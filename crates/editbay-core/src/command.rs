@@ -84,6 +84,12 @@ pub enum DocumentCommand {
     RemoveTransition {
         id: Uuid,
     },
+    SetClipMark {
+        mark: crate::ClipMark,
+    },
+    RemoveClipMark {
+        id: Uuid,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -117,6 +123,8 @@ impl DocumentCommand {
             "remove_caption_track",
             "set_transition",
             "remove_transition",
+            "set_clip_mark",
+            "remove_clip_mark",
         ]
     }
 
@@ -195,6 +203,8 @@ impl DocumentCommand {
                     .ok_or_else(|| Error::Invalid("Transition composition is absent".into()))?;
                 crate::editorial::rebuild_editorial(scene, &project.transitions)?;
             }
+            Self::SetClipMark { mark } => set(&mut project.clip_marks, mark.clone()),
+            Self::RemoveClipMark { id } => remove(&mut project.clip_marks, *id)?,
         }
         project.validate()
     }
@@ -229,6 +239,11 @@ impl Identified for crate::captions::CaptionTrack {
     }
 }
 impl Identified for crate::EditorialTransition {
+    fn id(&self) -> Uuid {
+        self.id
+    }
+}
+impl Identified for crate::ClipMark {
     fn id(&self) -> Uuid {
         self.id
     }
@@ -339,6 +354,7 @@ struct GroupChange {
     transitions: Vec<Delta<crate::EditorialTransition>>,
     captions: Vec<Delta<crate::captions::CaptionTrack>>,
     multicam: Vec<Delta<crate::multicam::MulticamSession>>,
+    clip_marks: Vec<Delta<crate::ClipMark>>,
     impact: ChangeImpact,
     label: String,
     bytes: usize,
@@ -356,6 +372,7 @@ impl GroupChange {
             transitions: differences(&before.transitions, &after.transitions),
             captions: differences(&before.captions, &after.captions),
             multicam: differences(&before.multicam, &after.multicam),
+            clip_marks: differences(&before.clip_marks, &after.clip_marks),
             impact: ChangeImpact::default(),
             label,
             bytes: 0,
@@ -384,6 +401,7 @@ impl GroupChange {
         restore(&mut project.transitions, &self.transitions, forward);
         restore(&mut project.captions, &self.captions, forward);
         restore(&mut project.multicam, &self.multicam, forward);
+        restore(&mut project.clip_marks, &self.clip_marks, forward);
     }
 
     fn impact_for(&self, before: &Project, after: &Project) -> ChangeImpact {
@@ -446,6 +464,7 @@ impl GroupChange {
             .chain(self.transitions.iter().map(|delta| delta.id))
             .chain(self.captions.iter().map(|delta| delta.id))
             .chain(self.multicam.iter().map(|delta| delta.id))
+            .chain(self.clip_marks.iter().map(|delta| delta.id))
             .collect();
         if self.name.is_some() || self.color.is_some() {
             entities.insert(before.id);

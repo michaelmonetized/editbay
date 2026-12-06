@@ -12,6 +12,7 @@ pub use authoring::{
     conform_sequence, sequence_from_audio, sequence_from_video, sequence_from_video_with_audio,
 };
 pub mod captions;
+pub mod clip_extract;
 mod command;
 mod composition;
 mod document;
@@ -25,6 +26,12 @@ mod storage;
 mod time;
 mod timeline;
 
+pub use clip_extract::{
+    ClipCutMode, ClipMark, MAX_CLIP_MARK_COLOR, MAX_CLIP_MARK_NAME_CHARS,
+    MAX_CLIP_MARK_NOTES_CHARS, MAX_CLIP_MARK_PATH_BYTES, MAX_CLIP_MARKS, adjacent_edge,
+    clip_output_filename, next_clip_mark_name, ordered_marks_for_source, sanitize_slug,
+    split_clip_mark,
+};
 pub use command::{
     ChangeImpact, CommandGroup, CommandReceipt, DocumentCommand, DocumentEditor, DocumentVersion,
 };

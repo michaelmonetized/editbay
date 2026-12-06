@@ -90,6 +90,19 @@ pub fn load_bounded(path: impl AsRef<Path>, bytes: u64) -> Result<Project> {
             asset.path = root.join(&asset.path);
         }
     }
+    for mark in &mut project.clip_marks {
+        if mark.source_path.starts_with(ARCHIVE_MEDIA) {
+            if mark.source_path.components().count() != 2
+                || !mark
+                    .source_path
+                    .components()
+                    .all(|part| matches!(part, std::path::Component::Normal(_)))
+            {
+                return Err(Error::Invalid("archive clip mark path is unsafe".into()));
+            }
+            mark.source_path = root.join(&mark.source_path);
+        }
+    }
     project.migrate()
 }
 
@@ -144,6 +157,14 @@ fn write_project(
             asset.path = relative.to_owned();
         }
     }
+    for mark in &mut stored.clip_marks {
+        if let Ok(relative) = mark.source_path.strip_prefix(&root)
+            && relative.starts_with(ARCHIVE_MEDIA)
+            && relative.components().count() == 2
+        {
+            mark.source_path = relative.to_owned();
+        }
+    }
     let mut bytes = serialize_bounded(&stored, true)?;
     bytes.push(b'\n');
     atomic_write(path, &bytes, new_only, expected)
@@ -155,6 +176,15 @@ fn write_project(
 /// Originals are read only, and the project is published last after media sync.
 pub fn archive_project(project: &Project, destination: impl AsRef<Path>) -> Result<PathBuf> {
     project.validate()?;
+    if project
+        .clip_marks
+        .iter()
+        .any(|mark| mark.source_id.is_none())
+    {
+        return Err(Error::Invalid(
+            "archive requires clip marks to reference ingested project sources".into(),
+        ));
+    }
     let destination = destination.as_ref();
     create_parents(destination)?;
     fs::create_dir(destination).map_err(|error| {
@@ -207,6 +237,21 @@ pub fn archive_project(project: &Project, destination: impl AsRef<Path>) -> Resu
             return Err(Error::Integrity);
         }
         asset.path = target;
+    }
+    for mark in &mut archived.clip_marks {
+        if let Some(source_id) = mark.source_id {
+            let source = archived
+                .sources
+                .iter()
+                .find(|source| source.id == source_id)
+                .ok_or_else(|| Error::Invalid("archive clip mark source is absent".into()))?;
+            let asset = archived
+                .assets
+                .iter()
+                .find(|asset| asset.id == source.asset)
+                .ok_or_else(|| Error::Invalid("archive clip mark asset is absent".into()))?;
+            mark.source_path = asset.path.clone();
+        }
     }
     File::open(&media)?.sync_all()?;
     let path = root.join("Project.editbay");

@@ -79,6 +79,8 @@ pub struct Project {
     pub captions: Vec<crate::captions::CaptionTrack>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub multicam: Vec<crate::multicam::MulticamSession>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub clip_marks: Vec<crate::ClipMark>,
 }
 
 impl Project {
@@ -92,6 +94,7 @@ impl Project {
             transitions: Vec::new(),
             captions: Vec::new(),
             multicam: Vec::new(),
+            clip_marks: Vec::new(),
             assets: Vec::new(),
             sources: Vec::new(),
             compositions: Vec::new(),
@@ -197,6 +200,20 @@ impl Project {
             }
             transition.validate(self)?;
         }
+        if self.clip_marks.len() > crate::MAX_CLIP_MARKS {
+            return Err(Error::Invalid(format!(
+                "project exceeds the {} clip mark limit",
+                crate::MAX_CLIP_MARKS
+            )));
+        }
+        for mark in &self.clip_marks {
+            mark.validate(self)?;
+            if !identities.insert(mark.id) || identities.len() > 100_000 {
+                return Err(Error::Invalid(
+                    "Duplicate clip mark identity or entity budget exceeded".into(),
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -208,6 +225,7 @@ impl Project {
             if !self.multicam.is_empty()
                 || !self.captions.is_empty()
                 || !self.transitions.is_empty()
+                || !self.clip_marks.is_empty()
                 || !self.assets.is_empty()
                 || !self.sources.is_empty()
                 || !self.compositions.is_empty()

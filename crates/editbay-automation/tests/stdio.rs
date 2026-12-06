@@ -323,3 +323,91 @@ async fn actual_mcp_authors_inspects_undoes_and_recovers_typed_composition() {
     assert_eq!(load(&path).unwrap().revision, 3);
     client.cancel().await.unwrap();
 }
+
+#[tokio::test]
+async fn actual_mcp_authors_undoes_redoes_and_checkpoints_clip_marks() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("Clip marks.editbay");
+    let recovery = directory.path().join("Recovery");
+    let project = Project::new("Clip marks").unwrap();
+    save_new(&project, &path).unwrap();
+    let client = start(&path, &recovery, true).await;
+    let inspected = success(call(&client, "inspect_document", json!({})).await);
+    let commands = inspected["capabilities"]["commands"].as_array().unwrap();
+    assert!(commands.iter().any(|c| c == "set_clip_mark"));
+    assert!(commands.iter().any(|c| c == "remove_clip_mark"));
+    let mark_id = "00000000-0000-0000-0000-000000000101";
+    let applied = success(
+        call(
+            &client,
+            "apply_commands",
+            json!({
+                "expected": DocumentVersion::of(&project),
+                "label": "Add clip mark",
+                "commands": [{
+                    "kind": "set_clip_mark",
+                    "mark": {
+                        "id": mark_id,
+                        "name": "Clip 001",
+                        "source_path": "/recordings/demo.mp4",
+                        "stream_index": 0,
+                        "time_base": {"numerator": 1, "denominator": 30000},
+                        "start_tick": 0,
+                        "end_tick": 60000,
+                        "cut_mode": "auto",
+                        "notes": "Opening",
+                        "color": 1
+                    }
+                }]
+            }),
+        )
+        .await,
+    );
+    assert_eq!(load(&path).unwrap().clip_marks.len(), 1);
+    let checkpoint = success(
+        call(
+            &client,
+            "create_checkpoint",
+            json!({"expected": applied["receipt"]["after"]}),
+        )
+        .await,
+    );
+    let rescued = recover_copy(
+        checkpoint["checkpoint"].as_str().unwrap(),
+        directory.path().join("Rescued marks.editbay"),
+    )
+    .unwrap();
+    assert_eq!(rescued.clip_marks.len(), 1);
+    let undone = success(
+        call(
+            &client,
+            "undo",
+            json!({"expected": applied["receipt"]["after"]}),
+        )
+        .await,
+    );
+    assert!(load(&path).unwrap().clip_marks.is_empty());
+    let redone = success(
+        call(
+            &client,
+            "redo",
+            json!({"expected": undone["receipt"]["after"]}),
+        )
+        .await,
+    );
+    assert_eq!(load(&path).unwrap().clip_marks.len(), 1);
+    success(
+        call(
+            &client,
+            "apply_commands",
+            json!({
+                "expected": redone["receipt"]["after"],
+                "label": "Remove clip mark",
+                "commands": [{"kind": "remove_clip_mark", "id": mark_id}]
+            }),
+        )
+        .await,
+    );
+    assert!(load(&path).unwrap().clip_marks.is_empty());
+    client.cancel().await.unwrap();
+}
