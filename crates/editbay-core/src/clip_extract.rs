@@ -46,8 +46,8 @@ pub struct ClipMark {
 }
 
 impl ClipMark {
-    /// Validate field bounds, timing arithmetic, and optional source link without touching disk.
-    pub fn validate(&self, project: &Project) -> Result<()> {
+    /// Validate standalone field bounds and timing arithmetic without requiring a full project.
+    pub fn validate_fields(&self) -> Result<()> {
         if self.id.is_nil() {
             return Err(Error::Invalid("clip mark identity must be nonempty".into()));
         }
@@ -74,6 +74,12 @@ impl ClipMark {
                 "clip mark color must be in 0..={MAX_CLIP_MARK_COLOR}"
             )));
         }
+        Ok(())
+    }
+
+    /// Validate field bounds, timing arithmetic, and optional source link without touching disk.
+    pub fn validate(&self, project: &Project) -> Result<()> {
+        self.validate_fields()?;
         if let Some(source_id) = self.source_id {
             if source_id.is_nil() {
                 return Err(Error::Invalid("clip mark source_id must not be nil".into()));

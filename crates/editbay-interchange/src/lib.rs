@@ -1,4 +1,6 @@
 //! Editorial formats connected to EditBay's retained sources and native graph.
+pub mod kdenlive;
+
 use editbay_core as eb;
 pub use filmcraft_interchange::{ExportOptions, Format, Report};
 use filmcraft_project as fp;
