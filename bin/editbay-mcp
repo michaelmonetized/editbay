@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+# Source-tree development wrapper for EditBay scoped MCP automation.
+# For fast startup without Cargo overhead, run ./target/release/editbay-mcp directly.
+SCRIPT_REAL="$(readlink -f -- "$0")"
+ROOT="$(CDPATH= cd -- "$(dirname -- "$SCRIPT_REAL")/.." && pwd -P)"
 exec cargo run --quiet --locked --manifest-path "$ROOT/Cargo.toml" --package editbay-automation --bin editbay-mcp -- "$@"

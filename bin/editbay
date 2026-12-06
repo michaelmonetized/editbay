@@ -1,9 +1,54 @@
 #!/usr/bin/env bash
 set -euo pipefail
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+# Source-tree development wrapper for EditBay.
+# For fast startup without Cargo overhead, run the installed bundle
+# ($HOME/.local/opt/editbay/current/bin/editbay) or prebuilt target/release binaries.
+SCRIPT_REAL="$(readlink -f -- "$0")"
+ROOT="$(CDPATH= cd -- "$(dirname -- "$SCRIPT_REAL")/.." && pwd -P)"
+
+if [ -z "${EDITBAY_TITLE_FONT-}" ] && [ -f "$ROOT/assets/liberation/LiberationSans-Regular.ttf" ]; then
+  export EDITBAY_TITLE_FONT="$ROOT/assets/liberation/LiberationSans-Regular.ttf"
+fi
+
+# Keep this CLI subcommand list synchronized across:
+#   1) bin/editbay
+#   2) crates/editbay-cli/src/main.rs
+#   3) crates/editbay-cli/src/install.rs (embedded packaged launcher)
+# Note: post-v0.1.0 craft/* branches (#87/#88) extend this list with interchange/caption/codec commands.
 case "${1-}" in
-  new|info|rename|apply|timeline|build-job|archive|clips|migrate|frame-plan|probe-media|ingest|decode-frame|export|export-range|export-profile|checkpoint|recoveries|recover|--help|-h|--version|-V)
-    exec cargo run --quiet --locked --manifest-path "$ROOT/Cargo.toml" --package editbay-cli -- "$@"
+  -V)
+    shift
+    exec cargo run --quiet --locked --manifest-path "$ROOT/Cargo.toml" --package editbay-cli --bin editbay -- --version "$@"
+    ;;
+  new|info|rename|apply|timeline|build-job|archive|clips|migrate|frame-plan|probe-media|ingest|decode-frame|export|export-range|export-profile|checkpoint|recoveries|recover|--help|-h|--version)
+    exec cargo run --quiet --locked --manifest-path "$ROOT/Cargo.toml" --package editbay-cli --bin editbay -- "$@"
+    ;;
+  --sound-device-worker|--delivery-worker|--pcm-worker|--picture-worker|--media-worker)
+    exec cargo run --quiet --locked --manifest-path "$ROOT/Cargo.toml" --package editbay-app --bin editbay-studio -- "$@"
+    ;;
+  --)
+    shift
+    if [ "$#" -eq 0 ]; then
+      exec cargo run --quiet --locked --manifest-path "$ROOT/Cargo.toml" --package editbay-app --bin editbay-studio
+    fi
+    STUDIO_ARGS=()
+    for arg in "$@"; do
+      case "$arg" in
+        -*)
+          STUDIO_ARGS+=("./$arg")
+          ;;
+        *)
+          STUDIO_ARGS+=("$arg")
+          ;;
+      esac
+    done
+    exec cargo run --quiet --locked --manifest-path "$ROOT/Cargo.toml" --package editbay-app --bin editbay-studio -- "${STUDIO_ARGS[@]}"
+    ;;
+  -*)
+    printf 'editbay: unknown option: %s\n' "$1" >&2
+    printf "Run 'editbay --help' for usage.\n" >&2
+    exit 2
     ;;
   *)
     exec cargo run --quiet --locked --manifest-path "$ROOT/Cargo.toml" --package editbay-app --bin editbay-studio -- "$@"

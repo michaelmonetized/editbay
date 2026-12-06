@@ -1,186 +1,270 @@
 # EditBay
 
-A native Rust production suite for Omarchy: editing, motion graphics, VFX, color,
-sound, and connected client/team workflows. The goal is to let professionals move
-their existing production work from macOS/Windows to Omarchy.
+EditBay is a native Rust non-linear video editor (NLE) for Linux and Omarchy (`x86_64` and `ARM64`), built offline-first under the MIT license. It combines linked picture/sound timeline editing, Vulkan GPU compositing, PipeWire realtime audio, FFmpeg media processing, checked H.264/AAC MP4, ProRes 4444/PCM MOV, and lossless MOV delivery, crash-safe recovery, and scoped MCP automation.
 
-The Rust implementation provides a native editor with linked picture and sound
-tracks, exact trims, slip/roll/slide edits, profile conformance, editable titles,
-fades, picture placement, color controls and sound levels. Checked H.264/AAC MP4,
-ProRes 4444/PCM MOV and lossless MOV exports share the preview graph and a bounded
-native queue. Projects support undo, automatic recovery and portable media archives.
-The workspace includes welcome, project tabs, local settings and shared brand banks.
-The [shipping candidate](docs/SHIPPING_CANDIDATE.md) records working routes,
-qualification results and remaining release decisions. The broader suite roadmap
-continues separately.
-The application and production workers use Rust with native dependencies.
+[Quickstart](#quickstart) · [Current Scope](#current-scope) · [Architecture](#architecture) · [Prerequisites](#prerequisites) · [Installed Bundle](#installed-bundle) · [Keyboard Shortcuts](#keyboard-shortcuts) · [Data Safety Guarantees](#data-safety-guarantees) · [Troubleshooting](#troubleshooting) · [Documentation](#documentation)
 
-## Roadmap and decisions
+> **Release-Prep Branch (`release/v0.1.0-prep`)**: Built directly on [PR #69](https://github.com/michaelmonetized/editbay/pull/69) (`fix/intelpro-picture-conversion`, `bf0c87a`, containing the full RC9 shipping candidate stack `#1`–`#67` plus the mandatory x86_64 narrow-picture SIMD memory-safety fix), adding verified launcher and first-run helper scripts. See [docs/SHIPPING_CANDIDATE.md](docs/SHIPPING_CANDIDATE.md) for qualification receipts and [drafts/pr-triage.md](https://github.com/michaelmonetized/editbay/blob/master/drafts/pr-triage.md) for merge planning.
 
-- [Complete implementation roadmap](docs/ROADMAP.md): stable issue IDs, dependencies,
-  all 18 gap areas, production AI, and complete-job acceptance gates.
-- [Implementation status and validation](docs/IMPLEMENTATION_STATUS.md): what works
-  in the Rust rewrite today and what remains unimplemented.
-- [Rust architecture](docs/ARCHITECTURE.md): native UI, typed compositions, GPU/color,
-  audio, jobs, recovery, inference, and cloud boundaries.
-- [Omadesign reference](docs/OMADESIGN_REFERENCE.md): actual 0.6.3 source locations
-  for welcome, recovery, projects, assets, cloud, and native ML shipping.
-- [AI models](docs/AI_MODELS.md): Meta-first candidates, capabilities, licenses,
-  portrait/video matting, offline edge refinement, optional local vision review,
-  native runtime feasibility, tracking, and rigging.
-- [Migration and adoption](docs/MIGRATION_AND_GTM.md): existing-project migration,
-  client workflows, cross-app assets, user acquisition, and earned retention.
-- [Release criteria](docs/RELEASE_CRITERIA.md): measurable enterprise/GTM gates.
-- [Native engine evidence](docs/evidence/r0-engine/README.md): actual ARM64
-  decode, FP16/FP32 composition, device-clock playback, export and cancellation.
-- [Native inference evidence](docs/evidence/r0-inference/README.md): pinned SAM 2.1
-  video/RVM artifacts, recurrent resume, active cancellation and independent references.
-- [Native automation](docs/AUTOMATION.md): scoped tools, typed commands, revision
-  ownership, atomic undo groups and future worker/inspection requirements.
-- [Reference jobs and fixtures](docs/evidence/r0-reference/README.md): actual local
-  source inventory, fixed native/interchange inputs and automation validation.
-- [Your local workspace](docs/LOCAL_WORKSPACE.md): native creation, saves, recovery,
-  settings and shared assets.
-- [Typed document model](docs/DOCUMENT_MODEL.md): schema migration, sources,
-  retiming, compositions, animation, commands and frame-plan inspection.
-- [Shared brand banks](docs/SHARED_BRANDS.md): compatible manifests, exact asset
-  copies, version ownership and collision rules.
+## Quickstart
 
-## Build and run
+### Track 1: 5-Minute Source Tryout
 
-Build on the local machine with Rust/Cargo:
+1. **Check host prerequisites** (strictly read-only by default):
+   ```sh
+   ./scripts/doctor.sh --mode source
+   ```
+
+2. **Build the workspace with locked dependencies** (keep temp fixtures inside the checkout):
+   ```sh
+   mkdir -p artifacts/tmp
+   export TMPDIR="$PWD/artifacts/tmp"
+   cargo build --workspace --locked
+   ```
+
+3. **Run a zero-media CLI + crash-recovery smoke test** (works immediately with no video files):
+   ```sh
+   ./target/debug/editbay new ./artifacts/tmp/demo.editbay "First Cut"
+   ./target/debug/editbay info ./artifacts/tmp/demo.editbay
+   ./target/debug/editbay checkpoint ./artifacts/tmp/demo.editbay ./artifacts/tmp/recovery
+   ./target/debug/editbay recoveries ./artifacts/tmp/recovery
+   # Recover the newest checkpoint into a separate independent project file:
+   CKPT="$(ls -t ./artifacts/tmp/recovery/*/*.checkpoint | head -n 1)"
+   ./target/debug/editbay recover "$CKPT" ./artifacts/tmp/demo-recovered.editbay
+   ```
+
+4. **Launch the native desktop studio**:
+   ```sh
+   ./target/debug/editbay-studio ./artifacts/tmp/demo.editbay
+   ```
+
+5. **Ingest media and run checked CLI export** (`editbay new` and `editbay ingest` register sources without creating a composition; author and save a timeline cut in `editbay-studio` — or via `editbay timeline` / `editbay build-job` — before reading its composition UUID from `editbay info`):
+   ```sh
+   ./target/debug/editbay probe-media /path/to/camera.mp4
+   ./target/debug/editbay ingest ./artifacts/tmp/demo.editbay /path/to/camera.mp4 0,1
+   # After creating and saving a timeline composition, read its UUID from `editbay info`:
+   ./target/debug/editbay export-profile ./artifacts/tmp/demo.editbay <COMPOSITION_UUID> ./artifacts/tmp/out.mp4 h264_mp4
+   ```
+
+> **Startup note**: `./bin/editbay` and `./bin/editbay-mcp` are Cargo development wrappers (`cargo run --quiet --locked`). For instant startup without Cargo overhead, invoke `./target/release/editbay`, `./target/release/editbay-studio`, or an installed bundle (`~/.local/opt/editbay/current/bin/editbay`).
+
+### Track 2: Installed Bundle and Desktop Setup
+
+See [Installed Bundle](#installed-bundle) below to pack a checksum-pinned bundle with `editbay-install`, install it atomically with rollback support, and wire `~/.local/bin/editbay`, `~/.local/bin/editbay-install`, the `.desktop` launcher, and `.editbay` MIME registration via [scripts/desktop-setup.sh](scripts/desktop-setup.sh).
+
+### Track 3: Scoped Native MCP Agent Setup
+
+`editbay-mcp` (`crates/editbay-automation`) is a **source-checkout binary** — it is **not** included in `editbay-install` bundles. Its startup arguments grant explicit file scope; RPC calls cannot access arbitrary paths outside the declared project and recovery directory.
 
 ```sh
-mkdir -p artifacts/tmp
-export TMPDIR="$PWD/artifacts/tmp"
-cargo build --workspace --locked
-cargo test --workspace --locked
-./bin/editbay
-./bin/editbay /path/to/client/cut.editbay
-./bin/editbay --help
-./bin/editbay new /path/to/client/cut.editbay "Client spot"
-./bin/editbay info /path/to/client/cut.editbay
-./bin/editbay rename /path/to/client/cut.editbay "Client spot revised"
-./bin/editbay apply /path/to/client/cut.editbay /path/to/commands.json
-./bin/editbay frame-plan /path/to/client/cut.editbay COMPOSITION_UUID 24
-./bin/editbay migrate /path/to/legacy.editbay /path/to/new-format.editbay
-./bin/editbay probe-media /path/to/camera.mp4
-./bin/editbay ingest /path/to/client/cut.editbay /path/to/camera.mp4 0,1
-./bin/editbay decode-frame /path/to/camera.mp4 1 SOURCE_TICK
-./bin/editbay checkpoint /path/to/client/cut.editbay /path/to/recovery
-./bin/editbay recoveries /path/to/recovery
-./bin/editbay recover /path/to/checkpoint /path/to/Recovered.editbay
-./bin/editbay archive /path/to/client/cut.editbay /path/to/new-archive
-./bin/editbay build-job /path/to/job.json /path/to/new.editbay
-./bin/editbay export-profile /path/to/client/cut.editbay COMPOSITION_UUID /path/to/new.mp4 h264_mp4
-./bin/editbay-mcp /path/to/client/cut.editbay /path/to/recovery
+# Fast prebuilt binary (recommended after `cargo build --release --locked -p editbay-automation`):
+./target/release/editbay-mcp /path/to/project.editbay /path/to/recovery
+
+# Or via the Cargo dev wrapper:
+./bin/editbay-mcp /path/to/project.editbay /path/to/recovery
 ```
 
-The native executable is `target/debug/editbay-studio`; the CLI is
-`target/debug/editbay`. The source launcher chooses the native app for no arguments
-or project paths, and the CLI for the listed commands. It builds/runs Rust with
-the lockfile. Projects use a fresh validated schema and stable
-UUID identity. Frame rates stay rational. Saves use synchronized atomic writes
-with writer locks and stale-edit rejection for edits. New files are published
-without replacing an existing destination. Checkpoints are immutable and integrity
-checked; recovery creates an independent copy and refuses to replace the original
-or an existing destination. Invalid checkpoints stay visible as errors alongside
-older valid work.
+Current scoped MCP capabilities: document and frame-plan inspection, version-checked project rename/command groups, atomic undo/redo, and checkpoint/recovery inspection.
 
-`cargo run --release --locked -p editbay-lab -- --help` lists native feasibility
-commands. FFmpeg development libraries and ALSA are required for those crates;
-the codec tests also use the FFmpeg executable to make synthetic fixtures.
-Rust 1.95 or newer matches the pinned Omadesign native stack requirements.
+### First-Run Adoption Flow
 
-`editbay-lab sound-blocks SOURCE` qualifies bounded original-channel sound
-against independent native PCM and declared worker timing/memory budgets.
-See [sound block contracts](docs/SOUND_BLOCKS.md).
+```text
+  git clone -b release/v0.1.0-prep
+                |
+                v
+     ./scripts/doctor.sh  ------> reports missing pacman/Rust prereqs
+                |
+                v
+   cargo build --workspace --locked   (or download verified v0.1.0 bundle)
+                |
+                v
+   editbay-install pack / install ------> atomic ~/.local/opt/editbay/current
+                |
+                v
+   ./scripts/desktop-setup.sh ----------> ~/.local/bin + .desktop + .editbay MIME
+                |
+                v
+   Edit -> Auto-Checkpoint -> Checked H.264 / ProRes / Lossless Export
+```
 
-The native viewer has Play/Pause and frame seeking with a bounded device-rate
-sound queue. `editbay-lab stream-sound SOURCE [full|cancel|kill|underrun]` exercises
-the actual device worker. `editbay-lab native-playback APP SOURCE NEW_DIRECTORY
-[full|half]` exercises the window, exact pause/resume and failure recovery.
-See [streaming sound contracts](docs/STREAMING_SOUND.md). Full sustained playback,
-hardware drift remain separate R2 gates.
+**Flow summary (plain text)**: Clone `release/v0.1.0-prep`, run `scripts/doctor.sh` to verify system packages and Rust >= 1.95, build with `cargo build --workspace --locked` (or verify a published bundle), install atomically under `~/.local/opt/editbay` with `editbay-install`, run `scripts/desktop-setup.sh` to create `~/.local/bin` symlinks and XDG desktop/MIME integration, then edit, checkpoint, and export.
 
-**Export…** offers H.264/AAC MP4, ProRes 4444/float-PCM MOV and lossless
-PNG/float-PCM MOV through supervised Rust workers. Every output picture and sound
-sample is checked before publication. The native chooser, queue, progress, cancel,
-visible errors and retry share the CLI delivery path.
-[Exact range export](docs/RANGE_DELIVERY.md) selects original-grid pictures and
-sound through native export options or `editbay export-range`.
-Existing destinations and source media are preserved. See
-[shared delivery](docs/SHARED_DELIVERY.md) for the exact eight-bit SDR profile,
-original sound channels, anonymous publication and current limits.
+## Current Scope
 
-The native Timeline creates linked picture/sound cuts from marked source ranges.
-Append, insert, overwrite, split, trim, move, slip, roll, slide and ripple removal
-use the same graph, undo, save, recovery, playback and export path. Additional track
-pairs support layered pictures and independent sound. `editbay timeline FILE REQUEST_JSON`
-and `editbay clips FILE COMPOSITION_ID` expose that exact core path. See
-[timeline authoring](docs/TIMELINE_AUTHORING.md) for supported profiles and controls.
+EditBay is local-first, offline, and MIT-licensed (see [LICENSE](LICENSE)). Local opening, editing, recovery, and export never require an account, login, network connection, or subscription.
 
-Source sequences can retain an explicitly selected sound stream at its natural
-timing, including delayed starts and partial-frame tails. `editbay-lab natural-sound
-SOURCE [WORKER_BINARY]` compares every output sample through the packaged worker
-against independent PCM. See [native source authoring](docs/NATIVE_PREVIEW.md).
+| Area | Works Today (`release/v0.1.0-prep` / RC9 + PR #69) | Roadmap / Staged Post-v0.1.0 PRs |
+| --- | --- | --- |
+| Editing | Linked A/V tracks, independent sound, append/insert/overwrite/split/trim/move/slip/roll/slide/ripple, rational conformance, one undo group per edit | Movable workspaces, direct timeline drag handles, multicam (`craft/*` PRs) |
+| Finishing | Editable ASCII titles (`1`–`1024` chars), fades, placement, exposure/contrast/saturation, linear gain | Unicode/SRT/VTT captions, color scopes, HDR/ICC color (`craft/*` PRs) |
+| Delivery | Checked H.264/AAC MP4, ProRes 4444/float-PCM MOV, lossless PNG RGBA8/float-PCM MOV (BT.709/sRGB SDR), exact range export, 8-job single-worker queue | DNxHR HQX MOV/MXF, HEVC MP4, VP9 WebM (`craft/*` PRs) |
+| Playback | Native PipeWire 1.4+ RT ring callback + GPU preview (2h ARM64 receipt: `345,600,000` samples, `0` underruns, `0.194580 / 0.194913 ms` max drift, `145,344 KiB` / `~141.9 MiB` peak RSS) | Broader x86_64/GPU hardware matrix and physical display/audio timing qualification |
+| Recovery & Portability | Atomic saves with writer locks, immutable checkpoints (`100/100` ARM64 kill/recover trials, input `p95 16.992 ms` / `max 23.458 ms`), portable `.editbay-media` archives | Cloud collaboration, role-based review links, team storage |
+| Automation & Interchange | Scoped stdio MCP (`editbay-mcp`, source-only) + full JSON CLI | EDL/FCPXML/OTIO/AAF/OMF interchange & relink (`craft/video-workflows`) |
+| Accessibility | Configurable workspace shortcuts (`Ctrl+N/O/S/Z`) and timeline hotkeys | Keyboard-only authoring & AccessKit controls (Issue #70 / UI-05 PRs; live screen-reader proof still open) |
 
-`editbay-lab inventory MEDIA_DIRECTORY NEW_JSON_REPORT` recursively inventories
-local source hashes and first decoded video pictures, reports incomplete/error
-states and refuses to overwrite an existing report. Native MCP currently exposes
-document inspection, project rename groups, undo/redo, checkpoint and recovery
-inspection. It uses the core command path and acknowledges edits after durable
-save. Its startup paths grant scope; RPC calls cannot choose arbitrary files.
+**Measured limits & architecture note**:
+- Full native qualification (2-hour audio, `100/100` recovery trials, GPU draw scheduling, and 3 owner-accepted real jobs) was recorded on **ARM64 Omarchy** (see [docs/SHIPPING_CANDIDATE.md](docs/SHIPPING_CANDIDATE.md)). On **x86_64**, PR #69 passed `274/274` workspace tests, guarded narrow-picture Memcheck verification, and local install verification, but has not undergone full native hardware qualification.
+- Disclosed ARM64 RC9 limits: the frozen 2-hour diagnostics recorder retried `4` disk-write errors (`strict_zero_retry_check_passed: false`; full `70,869`-observation trace independently audited); post-rollback GPU stream playback drew `896/900` frames with `4` catch-up skips (`p95 13.603 ms` vs initial `900/900` `p95 9.053 ms`); whole-source video indexing and workspace catalog scanning are each bounded to `500,000` entries.
 
-Typed sources/compositions/animation and frame-plan inspection now share the core
-command, undo, save and recovery path. Existing schema 1 projects/checkpoints
-migrate in memory; their source bytes remain intact until explicit save. Native
-media import selects actual streams, indexes picture timestamps and preserves
-original sound channels through undo/save/recovery; see
-[native ingest](docs/MEDIA_INGEST.md). Advanced timeline gestures, broader delivery
-profiles, cloud and artist inference workflows remain roadmap work. The older
-lab picture-only exporter and 30-second sound probe remain separate feasibility
-tools; production preview/playback and the first shared master use the paths above.
+## Architecture
 
-`EvaluationSnapshot` retains immutable compiled dependencies for repeated exact
-fractional/reverse frame planning. The published integer inspection format is
-preserved. `editbay-lab evaluation SOURCE ITERATIONS [SYNTHETIC_INDEX_PICTURES]`
-measures actual indexed source planning and optional, explicitly synthetic index
-stress. See [temporal evaluation](docs/TEMPORAL_EVALUATION.md). This does not yet
-provide rendered composition playback or export.
+```text
++-------------------+   +-------------------+   +-----------------------+
+|  editbay-studio   |   |    editbay CLI    |   |  editbay-mcp (stdio)  |
+|  (eframe / wgpu)  |   |  (JSON commands)  |   |  (scoped automation)  |
++---------+---------+   +---------+---------+   +-----------+-----------+
+          |                       |                         |
+          +-----------------------+-------------------------+
+                                  |
+                                  v
+            +-------------------------------------------+
+            |               editbay-core                |
+            |  Typed Schema 2 Document, Rational Time,  |
+            |  Revision-Checked Commands, Atomic Saves, |
+            |  Immutable Checkpoints & Portable Archive |
+            +---------------------+---------------------+
+                                  |
+       +--------------------------+--------------------------+
+       |                          |                          |
+       v                          v                          v
++--------------+        +-------------------+       +-----------------+
+| editbay-media|        |  editbay-render   |       |  editbay-audio  |
+| Isolated C11 |        |  Shared FP16/FP32 |       | Supervised RT   |
+| FFmpeg Decode|        |  wgpu Compositor  |       | PipeWire 1.4+   |
+| & QC Encode  |        |  (Preview=Export) |       | Sound Ring      |
++--------------+        +-------------------+       +-----------------+
+```
 
-`editbay-lab picture-cache SOURCE` qualifies the bounded, source-owned native
-decoded-picture provider against actual sequential pixels. Cached and externally
-held outputs stay charged through eviction, cleanup and document rebinding. See
-[decoded pictures](docs/PICTURE_CACHE.md) for ownership, memory and remaining
-native playback integration.
+**Architecture summary (plain text)**: Three frontends — the native desktop app (`editbay-studio`), the JSON CLI (`editbay`), and the source-only scoped MCP server (`editbay-mcp`) — all drive the same `editbay-core` typed Schema 2 document and revision-checked command engine, which owns atomic saves, immutable recovery checkpoints, and portable archives. Heavy media work runs off the UI thread across supervised native workers: `editbay-media` (C11 FFmpeg decode/encode and output QC), `editbay-render` (shared FP16/FP32 `wgpu` compositor used identically by preview and export), and `editbay-audio` (supervised realtime PipeWire 1.4+ output ring).
 
-`editbay-lab render-graph SOURCE` qualifies the shared typed SDR picture renderer
-against real native source pixels at FP16/FP32. Working textures stay resident;
-display/output conversion and float readback are explicit boundaries. See
-[GPU pictures](docs/GPU_PICTURES.md) for supported operations, color, ownership,
-budgets and remaining native presentation/process/audio integration.
+## Prerequisites
 
-Keep project builds, worktrees, temporary files and private evidence under this
-checkout. `/target/` and `/artifacts/` are ignored. Set `TMPDIR` as above for local
-tests so their temporary fixtures also stay here. The older committed evidence
-retains its original artifact paths; those historical paths are not working
-storage instructions or promises that private binaries remain available.
+### Arch Linux and Omarchy
 
-`editbay-lab picture-worker SOURCE [WORKER_BINARY]` qualifies the retained native
-codec process and sealed, bounded RGBA handoff. `render-graph-worker` runs the
-same typed GPU graph through that provider. The packaged app/CLI both host this
-Rust endpoint. See [isolated pictures](docs/WORKER_PICTURES.md) for source/receipt
-ownership, consumer pins, cancellation/retry and qualification limits. Native
-surface presentation now uses the same graph on the window's own device. Create
-a sequence from an imported video, step or scrub its exact frame numbers, then
-save or recover the editable document. Cancel and Retry supervise the actual
-codec job. See [native preview](docs/NATIVE_PREVIEW.md) for ownership, timing,
-color and qualification limits. Audio-clock scheduling and complete delivery
-remain open.
+Install all verified build and runtime dependencies in one command:
 
-`editbay-lab pcm-worker SOURCE [WORKER_BINARY]` checks bounded original-channel
-sound transport through a packaged app/CLI codec child. `sound-blocks-worker`
-uses that route in the same nested gain/mix renderer as `sound-blocks`.
-See [isolated sound](docs/WORKER_SOUND.md) for ownership, budgets, cancellation
-and the remaining streaming playback and delivery gates.
+```sh
+sudo pacman -S --needed \
+  rust pkgconf base-devel clang \
+  ffmpeg pipewire dbus alsa-lib \
+  ttf-liberation vulkan-icd-loader xdg-desktop-portal
+```
+
+Also install the matching Vulkan driver package for your GPU if not already present (for example `vulkan-intel`, `vulkan-radeon`, or `nvidia-utils`).
+
+### Exact Verified Requirements
+
+- **Rust toolchain**: `rustc >= 1.95` (Rust edition `2024`) and `cargo`.
+- **C/C++ and bindgen toolchain**: C11 compiler (`cc` from `base-devel`), `pkg-config` (`pkgconf`), and `clang` / `libclang.so` (required by `bindgen`/`clang-sys` for `pipewire-sys` and `libspa-sys`).
+- **Five FFmpeg development libraries**: `libavformat`, `libavcodec`, `libavutil`, `libswscale`, and `libswresample` plus the `ffmpeg` and `ffprobe` CLIs (all provided by Arch's standard `ffmpeg` package; no legacy FFmpeg 5 pin).
+- **Audio libraries**: `libpipewire-0.3 >= 1.4.0`, `libspa-0.2` (`pipewire`), `dbus-1` (`dbus`, for realtime audio thread priority), and `alsa` (`alsa-lib`).
+- **Runtime desktop & fonts**: Vulkan ICD + `/dev/dri/renderD*`, Wayland or X11 display session, `xdg-desktop-portal` (native file chooser), and `LiberationSans-Regular.ttf` (`ttf-liberation` or repo `assets/liberation/LiberationSans-Regular.ttf`).
+- **Disk and compile expectations**: Plan for at least `5 GiB` free disk space before compiling from source (`[profile.dev]` sets `incremental = false` with `opt-level = 2/3` on core/audio/font crates; `[profile.release]` uses `lto = "thin"` and `codegen-units = 1`).
+- **Optional bundle packing (`editbay-install pack`)**: Requires `pacman`, `ldd`, `/usr/share/pipewire/client.conf`, and `/usr/share/licenses/{spdx,common}`.
+
+Verify your machine at any time with `./scripts/doctor.sh` (read-only O(1) checks by default).
+
+## Installed Bundle
+
+`editbay-install` packages `editbay-studio`, `editbay-cli`, `editbay-install`, their resolved native library closure, PipeWire/SPA modules, host audio config fragments, `LiberationSans-Regular.ttf`, and Rust/native license notices into a SHA-256-verified bundle with atomic `current`/`previous` rollback.
+
+### Pack and Install Locally (From Source Checkout)
+
+Run `editbay-install pack` from the **source repository root** with Cargo dependencies already cached (`cargo fetch --locked`) and a **non-existent destination directory**:
+
+```sh
+mkdir -p ./artifacts
+cargo build --release --locked --bin editbay --bin editbay-studio --bin editbay-install
+./target/release/editbay-install pack target/release ./artifacts/editbay-local 0.1.0-local
+MANIFEST_SHA="$(sha256sum ./artifacts/editbay-local/manifest.json | awk '{print $1}')"
+./target/release/editbay-install install ./artifacts/editbay-local "$HOME/.local/opt/editbay" "$MANIFEST_SHA"
+```
+
+*(For downloaded GitHub Release bundles, never self-attest `manifest.json` — verify the archive against `SHA256SUMS` and pass the published release manifest SHA-256 directly; see [drafts/release-notes.md](https://github.com/michaelmonetized/editbay/blob/master/drafts/release-notes.md).)*
+
+### Link onto `PATH` and Register Desktop / MIME Entry
+
+```sh
+./scripts/desktop-setup.sh --prefix "$HOME/.local/opt/editbay"
+# Add ~/.local/bin to PATH if not already set, then verify:
+"$HOME/.local/bin/editbay" --version
+```
+
+`scripts/desktop-setup.sh` runs strictly unprivileged (no `sudo`), verifies bundle confinement and integrity, links `~/.local/bin/editbay` and `~/.local/bin/editbay-install` through `<prefix>/current/bin/*` (so future updates and rollbacks take effect automatically), installs `~/.local/share/applications/editbay.desktop`, and registers `*.editbay` under `~/.local/share/mime/packages/editbay.xml`.
+
+### Verify, Roll Back, or Remove Desktop Integration
+
+```sh
+# Verify installed bundle integrity:
+editbay-install verify "$HOME/.local/opt/editbay"
+
+# Roll back atomically to the previous version (projects and recovery stay untouched):
+editbay-install rollback "$HOME/.local/opt/editbay"
+
+# Remove ~/.local/bin symlinks and .desktop/MIME files (preserves ~/.local/opt/editbay and projects):
+./scripts/desktop-setup.sh --prefix "$HOME/.local/opt/editbay" --uninstall
+```
+
+## Keyboard Shortcuts
+
+Workspace shortcuts are customizable in Settings (`Ctrl+A`, `Ctrl+C`, `Ctrl+V`, and `Ctrl+X` remain reserved for text selection and the clipboard). History and single-key timeline shortcuts pause automatically while typing in text fields.
+
+| Scope | Shortcut | Action |
+| --- | --- | --- |
+| Workspace | `Ctrl+N` | New project |
+| Workspace | `Ctrl+O` | Open project |
+| Workspace | `Ctrl+S` | Save project |
+| Workspace | `Ctrl+Shift+S` | Save project as new file |
+| Workspace | `Ctrl+Z` | Undo last edit group |
+| Workspace | `Ctrl+Shift+Z` | Redo |
+| Timeline | `I` | Mark source In |
+| Timeline | `O` | Mark source Out |
+| Timeline | `E` | Append marked range to timeline |
+| Timeline | `W` | Insert marked range at record frame |
+| Timeline | `S` | Split selected clip at record frame |
+| Timeline | `Delete` | Remove selected clip |
+
+## Data Safety Guarantees
+
+- **Original media and existing outputs are never overwritten**: `new`, `recover`, `archive`, `migrate`, and all export commands refuse to clobber an existing destination path and never mutate source footage.
+- **Atomic saves with writer locks**: Saves write atomically with file locks and reject stale concurrent edits instead of silently overwriting another writer.
+- **Immutable crash recovery**: Checkpoints under `~/.local/state/editbay/recovery` are integrity-checked and immutable; recovering a checkpoint always creates a separate independent `.editbay` copy and keeps corrupt files visible alongside older valid checkpoints.
+- **Non-destructive install and rollback**: `editbay-install install` and `rollback` stage and verify every file before atomically switching `current`; corrupt updates abort before switching, and user projects, preferences, and recovery checkpoints are never touched.
+- **Offline and local-first**: Zero telemetry, zero login wall, zero subscription dependency.
+
+## Troubleshooting
+
+- **`PipeWire 1.4.0 development libraries are required` during build**: Upgrade Arch package `pipewire` to `>= 1.4.0` and ensure `pkgconf` is installed. Run `./scripts/doctor.sh --mode source` to confirm `libpipewire-0.3 >= 1.4.0` and `libspa-0.2`.
+- **`bindgen` / `libclang` or `dbus-1` or FFmpeg build failures**: Install `clang`, `dbus`, and `ffmpeg` (`sudo pacman -S --needed clang dbus ffmpeg alsa-lib pkgconf base-devel`). Confirm all five FFmpeg libraries (`libavformat`, `libavcodec`, `libavutil`, `libswscale`, `libswresample`) resolve via `pkg-config`.
+- **x86_64 crash decoding narrow videos**: Do **not** build x86_64 from `stack/release-package` (`#67`); this branch includes [PR #69](https://github.com/michaelmonetized/editbay/pull/69) (`bf0c87a`).
+- **Missing title font on source runs**: `./bin/editbay` automatically defaults `EDITBAY_TITLE_FONT` to `assets/liberation/LiberationSans-Regular.ttf` when unset or empty. If running `target/debug/editbay-studio` directly without system `ttf-liberation`, export `EDITBAY_TITLE_FONT="$PWD/assets/liberation/LiberationSans-Regular.ttf"`.
+- **Window fails to open or no native file picker**: Confirm a Vulkan driver + `vulkan-icd-loader`, an active Wayland/X11 session (`WAYLAND_DISPLAY` or `DISPLAY`), and `xdg-desktop-portal` are running (`./scripts/doctor.sh`).
+- **Audio playback fails or underruns**: Ensure PipeWire is active (`systemctl --user status pipewire`). For sustained low-latency speaker playback setup, see [docs/NATIVE_AUDIO_SETUP.md](docs/NATIVE_AUDIO_SETUP.md).
+- **`editbay: command not found` after `editbay-install install`**: Run `./scripts/desktop-setup.sh --prefix "$HOME/.local/opt/editbay"` and add `export PATH="$HOME/.local/bin:$PATH"` to your shell profile.
+- **`editbay -V` exits with an error on RC9 and current `release/v0.1.0-prep` packed bundles**: Use `editbay --version` on packed bundles (source-tree `./bin/editbay -V` on this branch translates `-V` to `--version`, and the Rust `editbay-cli` fix is tracked for `v0.1.0` tagging).
+- **Low `/tmp` or disk space during tests/builds**: Keep temporary files inside the checkout (`mkdir -p artifacts/tmp && export TMPDIR="$PWD/artifacts/tmp"`) and confirm `>= 5 GiB` free on `$HOME` via `./scripts/doctor.sh`.
+
+## Documentation
+
+### Engineering and Qualification Docs
+
+- [Shipping Candidate Specification & Qualification](docs/SHIPPING_CANDIDATE.md)
+- [Complete Implementation Roadmap](docs/ROADMAP.md)
+- [Implementation Status and Validation](docs/IMPLEMENTATION_STATUS.md)
+- [Rust Architecture](docs/ARCHITECTURE.md)
+- [Your Local Workspace](docs/LOCAL_WORKSPACE.md)
+- [Native Audio Preparation](docs/NATIVE_AUDIO_SETUP.md)
+- [Native Automation (MCP)](docs/AUTOMATION.md)
+- [Release Criteria](docs/RELEASE_CRITERIA.md)
+- [Migration and Adoption](docs/MIGRATION_AND_GTM.md)
+- [Shared Brand Banks](docs/SHARED_BRANDS.md)
+- [Typed Document Model](docs/DOCUMENT_MODEL.md)
+
+### Scripts and Release Planning
+
+- [Host Prerequisite Preflight Script](scripts/doctor.sh)
+- [User Desktop and PATH Setup Script](scripts/desktop-setup.sh)
+- [Open PR and Issue Triage (on `master`)](https://github.com/michaelmonetized/editbay/blob/master/drafts/pr-triage.md)
+- [v0.1.0 Release Notes Draft (on `master`)](https://github.com/michaelmonetized/editbay/blob/master/drafts/release-notes.md)
+- [GitHub Releases](https://github.com/michaelmonetized/editbay/releases)
