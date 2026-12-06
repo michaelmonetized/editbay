@@ -32,6 +32,20 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--clip-worker")) {
+        if let Err(error) = editbay_media::clip_worker::serve() {
+            eprintln!("editbay clip worker: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--clip-export-worker")) {
+        if let Err(error) = editbay_interchange::export_worker::serve_export_worker() {
+            eprintln!("editbay clip export worker: {error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--media-worker")) {
         if let Err(error) = editbay_media::worker::serve() {
             eprintln!("editbay media worker: {error}");

@@ -3,6 +3,7 @@
 pub mod brand;
 pub mod brand_ui;
 pub mod catalog;
+pub mod clip_ui;
 pub mod color_ui;
 pub mod delivery_ui;
 pub mod diagnostics;

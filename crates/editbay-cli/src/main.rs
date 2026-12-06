@@ -445,6 +445,15 @@ fn main() -> ExitCode {
             }
         };
     }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--clip-export-worker")) {
+        return match editbay_interchange::export_worker::serve_export_worker() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("editbay clip export worker: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--media-worker")) {
         return match editbay_media::worker::serve() {
             Ok(()) => ExitCode::SUCCESS,

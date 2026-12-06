@@ -814,6 +814,7 @@ impl ClipWorker {
             match child.try_wait() {
                 Ok(Some(_)) => {
                     self.child = None;
+                    self.cmd_tx = None;
                 }
                 Ok(None) => {
                     if self
@@ -828,6 +829,8 @@ impl ClipWorker {
                     self.kill_async();
                 }
             }
+        } else {
+            self.cmd_tx = None;
         }
         let writer_done = self
             .writer_thread

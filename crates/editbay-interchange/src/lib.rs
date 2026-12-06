@@ -1,4 +1,5 @@
 //! Editorial formats connected to EditBay's retained sources and native graph.
+pub mod export_worker;
 pub mod kdenlive;
 
 use editbay_core as eb;
