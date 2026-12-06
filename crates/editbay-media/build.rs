@@ -1,7 +1,13 @@
 fn main() {
     let mut adapter = cc::Build::new();
     adapter
-        .files(["native/codec.c", "native/reader.c", "native/color.c"])
+        .files([
+            "native/eb_input.c",
+            "native/codec.c",
+            "native/reader.c",
+            "native/color.c",
+            "native/clip_index.c",
+        ])
         .flag_if_supported("-std=c11")
         .warnings_into_errors(true);
     let libraries = [
@@ -27,8 +33,11 @@ fn main() {
             .probe(library)
             .expect("Native media/color development libraries are required");
     }
+    println!("cargo:rerun-if-changed=native/eb_input.h");
+    println!("cargo:rerun-if-changed=native/eb_input.c");
     println!("cargo:rerun-if-changed=native/codec.c");
     println!("cargo:rerun-if-changed=native/reader.c");
     println!("cargo:rerun-if-changed=native/color.c");
     println!("cargo:rerun-if-changed=native/color_metadata.h");
+    println!("cargo:rerun-if-changed=native/clip_index.c");
 }

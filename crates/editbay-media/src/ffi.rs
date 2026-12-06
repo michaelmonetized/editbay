@@ -118,6 +118,67 @@ unsafe extern "C" {
     fn eb_delivery_available(format: c_int) -> c_int;
     fn eb_error(code: c_int, message: *mut c_char, length: usize);
     fn eb_version() -> *const c_char;
+    fn eb_index_packets(
+        descriptor: c_int,
+        label: *const c_char,
+        requested_stream: c_int,
+        max_video_packets: u64,
+        max_keyframes: u32,
+        force_scan: c_int,
+        cancel: *mut c_void,
+        progress_packets: *mut std::sync::atomic::AtomicU64,
+        out: *mut RawIndexResult,
+    ) -> c_int;
+    fn eb_index_free(res: *mut RawIndexResult);
+    fn eb_scrubber_open(
+        descriptor: c_int,
+        label: *const c_char,
+        stream_index: c_int,
+        max_width: c_int,
+        max_height: c_int,
+        cancel: *mut c_void,
+        out_dst_width: *mut c_int,
+        out_dst_height: *mut c_int,
+        error: *mut c_int,
+    ) -> *mut c_void;
+    fn eb_scrubber_seed_keyframes(
+        scrubber: *mut c_void,
+        pts: *const i64,
+        dts: *const i64,
+        pos: *const i64,
+        count: u32,
+    ) -> c_int;
+    fn eb_scrubber_decode(
+        scrubber: *mut c_void,
+        mode: c_int,
+        target_pts: i64,
+        keyframe_pts: i64,
+        nominal_frame_ticks: i64,
+        latest_serial: *const std::sync::atomic::AtomicU64,
+        request_serial: u64,
+        rgba_out: *mut u8,
+        capacity: usize,
+        out_pts: *mut i64,
+    ) -> c_int;
+    fn eb_scrubber_step_next(
+        scrubber: *mut c_void,
+        latest_serial: *const std::sync::atomic::AtomicU64,
+        request_serial: u64,
+        rgba_out: *mut u8,
+        capacity: usize,
+        out_pts: *mut i64,
+    ) -> c_int;
+    fn eb_scrubber_step_prev(
+        scrubber: *mut c_void,
+        current_pts: i64,
+        prev_keyframe_pts: i64,
+        latest_serial: *const std::sync::atomic::AtomicU64,
+        request_serial: u64,
+        rgba_out: *mut u8,
+        capacity: usize,
+        out_pts: *mut i64,
+    ) -> c_int;
+    fn eb_scrubber_close(scrubber: *mut c_void);
 }
 
 /// One bounded native RGB ICC transform into the existing linear working gamut.
@@ -989,4 +1050,360 @@ pub(crate) fn worker_limits() -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub(crate) fn effective_uid() -> u32 {
+    unsafe { libc::geteuid() }
+}
+
+pub(crate) const EB_SCRUB_PREEMPTED: i32 = -20001;
+pub(crate) const EB_ERR_STREAM_COPY_UNSUPPORTED: i32 = -20002;
+pub(crate) const EB_ERR_PACKET_CAP: i32 = -20003;
+pub(crate) const EB_ERR_KEYFRAME_CAP: i32 = -20004;
+
+pub(crate) fn map_clip_error(code: i32, cancel: &Cancellation) -> Error {
+    if cancel.is_cancelled() {
+        return Error::Cancelled;
+    }
+    match code {
+        EB_SCRUB_PREEMPTED => Error::Preempted,
+        EB_ERR_STREAM_COPY_UNSUPPORTED => Error::StreamCopyUnsupported(
+            "container or codec is not MP4 stream-copy compatible".into(),
+        ),
+        EB_ERR_PACKET_CAP => Error::Invalid("recording exceeds the packet indexing budget".into()),
+        EB_ERR_KEYFRAME_CAP => {
+            Error::Invalid("recording exceeds the keyframe indexing budget".into())
+        }
+        c if c == -libc::ENOSPC || c == -libc::EDQUOT => Error::DiskFull(error(code).to_string()),
+        _ => error(code),
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct RawIndexResult {
+    stream_index: c_int,
+    audio_stream_index: c_int,
+    width: c_int,
+    height: c_int,
+    base_num: c_int,
+    base_den: c_int,
+    fps_num: c_int,
+    fps_den: c_int,
+    codec_id: c_int,
+    audio_codec_id: c_int,
+    audio_sample_rate: c_int,
+    audio_channels: c_int,
+    flags: u32,
+    total_video_packets: u64,
+    first_pts: i64,
+    last_pts: i64,
+    end_pts: i64,
+    keyframe_count: u32,
+    pts: *mut i64,
+    dts: *mut i64,
+    pos: *mut i64,
+    frame_index: *mut u32,
+    open_gop: *mut u8,
+}
+
+pub(crate) struct NativeIndexData {
+    pub stream_index: u32,
+    pub audio_stream_index: i32,
+    pub width: u32,
+    pub height: u32,
+    pub base_num: u32,
+    pub base_den: u32,
+    pub fps_num: u32,
+    pub fps_den: u32,
+    pub codec_id: i32,
+    pub audio_codec_id: i32,
+    pub audio_sample_rate: u32,
+    pub audio_channels: u32,
+    pub flags: u16,
+    pub total_video_packets: u64,
+    pub first_pts: i64,
+    pub last_pts: i64,
+    pub end_pts: i64,
+    pub pts: Vec<i64>,
+    pub dts: Vec<i64>,
+    pub pos: Vec<i64>,
+    pub frame_index: Vec<u32>,
+    pub open_gop: Vec<u8>,
+}
+
+pub(crate) struct IndexScanParams<'a> {
+    pub requested_stream: Option<u32>,
+    pub max_video_packets: u64,
+    pub max_keyframes: u32,
+    pub force_scan: bool,
+    pub cancel: &'a Cancellation,
+    pub progress: Option<&'a std::sync::atomic::AtomicU64>,
+}
+
+pub(crate) fn index_packets(
+    file: &File,
+    label: &Path,
+    params: &IndexScanParams<'_>,
+) -> Result<NativeIndexData> {
+    let label = path_string(label)?;
+    let req = match params.requested_stream {
+        Some(idx) => {
+            i32::try_from(idx).map_err(|_| Error::Invalid("stream index overflow".into()))?
+        }
+        None => -1,
+    };
+    let mut raw = RawIndexResult {
+        audio_stream_index: -1,
+        ..Default::default()
+    };
+    let progress_ptr = params
+        .progress
+        .map(|p| std::ptr::from_ref(p).cast_mut())
+        .unwrap_or(std::ptr::null_mut());
+    let code = unsafe {
+        eb_index_packets(
+            file.as_raw_fd(),
+            label.as_ptr(),
+            req,
+            params.max_video_packets,
+            params.max_keyframes,
+            c_int::from(params.force_scan),
+            params.cancel.0.pointer(),
+            progress_ptr,
+            &mut raw,
+        )
+    };
+    struct Guard(RawIndexResult);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            unsafe { eb_index_free(&mut self.0) };
+        }
+    }
+    let guard = Guard(raw);
+    if code < 0 {
+        return Err(map_clip_error(code, params.cancel));
+    }
+    params.cancel.check()?;
+    let r = &guard.0;
+    let count = r.keyframe_count as usize;
+    if count == 0
+        || r.pts.is_null()
+        || r.dts.is_null()
+        || r.pos.is_null()
+        || r.frame_index.is_null()
+        || r.open_gop.is_null()
+    {
+        return Err(Error::Invalid(
+            "native packet index returned empty keyframes".into(),
+        ));
+    }
+    let pts = unsafe { std::slice::from_raw_parts(r.pts, count) }.to_vec();
+    let dts = unsafe { std::slice::from_raw_parts(r.dts, count) }.to_vec();
+    let pos = unsafe { std::slice::from_raw_parts(r.pos, count) }.to_vec();
+    let frame_index = unsafe { std::slice::from_raw_parts(r.frame_index, count) }.to_vec();
+    let open_gop = unsafe { std::slice::from_raw_parts(r.open_gop, count) }.to_vec();
+    Ok(NativeIndexData {
+        stream_index: u32::try_from(r.stream_index)
+            .map_err(|_| Error::Invalid("invalid video stream index".into()))?,
+        audio_stream_index: r.audio_stream_index,
+        width: u32::try_from(r.width).map_err(|_| Error::Invalid("invalid video width".into()))?,
+        height: u32::try_from(r.height)
+            .map_err(|_| Error::Invalid("invalid video height".into()))?,
+        base_num: u32::try_from(r.base_num)
+            .map_err(|_| Error::Invalid("invalid time_base numerator".into()))?,
+        base_den: u32::try_from(r.base_den)
+            .map_err(|_| Error::Invalid("invalid time_base denominator".into()))?,
+        fps_num: u32::try_from(r.fps_num)
+            .map_err(|_| Error::Invalid("invalid fps numerator".into()))?,
+        fps_den: u32::try_from(r.fps_den)
+            .map_err(|_| Error::Invalid("invalid fps denominator".into()))?,
+        codec_id: r.codec_id,
+        audio_codec_id: r.audio_codec_id,
+        audio_sample_rate: u32::try_from(r.audio_sample_rate.max(0)).unwrap_or(0),
+        audio_channels: u32::try_from(r.audio_channels.max(0)).unwrap_or(0),
+        flags: r.flags as u16,
+        total_video_packets: r.total_video_packets,
+        first_pts: r.first_pts,
+        last_pts: r.last_pts,
+        end_pts: r.end_pts,
+        pts,
+        dts,
+        pos,
+        frame_index,
+        open_gop,
+    })
+}
+
+pub(crate) struct NativeScrubber {
+    pointer: NonNull<c_void>,
+    cancel: Cancellation,
+    pub dst_width: u32,
+    pub dst_height: u32,
+}
+
+unsafe impl Send for NativeScrubber {}
+
+impl NativeScrubber {
+    pub(crate) fn open(
+        file: &File,
+        label: &Path,
+        stream_index: u32,
+        max_width: u32,
+        max_height: u32,
+        cancel: Cancellation,
+    ) -> Result<Self> {
+        let label = path_string(label)?;
+        let st = i32::try_from(stream_index)
+            .map_err(|_| Error::Invalid("stream index overflow".into()))?;
+        let mw = i32::try_from(max_width).unwrap_or(960);
+        let mh = i32::try_from(max_height).unwrap_or(540);
+        let mut dst_w = 0;
+        let mut dst_h = 0;
+        let mut code = 0;
+        let ptr = unsafe {
+            eb_scrubber_open(
+                file.as_raw_fd(),
+                label.as_ptr(),
+                st,
+                mw,
+                mh,
+                cancel.0.pointer(),
+                &mut dst_w,
+                &mut dst_h,
+                &mut code,
+            )
+        };
+        let pointer = NonNull::new(ptr).ok_or_else(|| map_clip_error(code, &cancel))?;
+        Ok(Self {
+            pointer,
+            cancel,
+            dst_width: u32::try_from(dst_w)
+                .map_err(|_| Error::Invalid("invalid preview width".into()))?,
+            dst_height: u32::try_from(dst_h)
+                .map_err(|_| Error::Invalid("invalid preview height".into()))?,
+        })
+    }
+
+    pub(crate) fn seed_keyframes(&mut self, pts: &[i64], dts: &[i64], pos: &[i64]) -> Result<()> {
+        if pts.len() != dts.len() || pts.len() != pos.len() {
+            return Err(Error::Invalid("keyframe arrays length mismatch".into()));
+        }
+        let count = u32::try_from(pts.len())
+            .map_err(|_| Error::Invalid("keyframe count overflow".into()))?;
+        let code = unsafe {
+            eb_scrubber_seed_keyframes(
+                self.pointer.as_ptr(),
+                pts.as_ptr(),
+                dts.as_ptr(),
+                pos.as_ptr(),
+                count,
+            )
+        };
+        if code < 0 {
+            Err(map_clip_error(code, &self.cancel))
+        } else {
+            Ok(())
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode(
+        &mut self,
+        exact: bool,
+        target_pts: i64,
+        keyframe_pts: i64,
+        nominal_frame_ticks: i64,
+        latest_serial: Option<&std::sync::atomic::AtomicU64>,
+        request_serial: u64,
+        rgba: &mut [u8],
+    ) -> Result<i64> {
+        let mut out_pts = 0i64;
+        let serial_ptr = latest_serial
+            .map(std::ptr::from_ref)
+            .unwrap_or(std::ptr::null());
+        let code = unsafe {
+            eb_scrubber_decode(
+                self.pointer.as_ptr(),
+                c_int::from(exact),
+                target_pts,
+                keyframe_pts,
+                nominal_frame_ticks,
+                serial_ptr,
+                request_serial,
+                rgba.as_mut_ptr(),
+                rgba.len(),
+                &mut out_pts,
+            )
+        };
+        if code < 0 {
+            Err(map_clip_error(code, &self.cancel))
+        } else {
+            Ok(out_pts)
+        }
+    }
+
+    pub(crate) fn step_next(
+        &mut self,
+        latest_serial: Option<&std::sync::atomic::AtomicU64>,
+        request_serial: u64,
+        rgba: &mut [u8],
+    ) -> Result<i64> {
+        let mut out_pts = 0i64;
+        let serial_ptr = latest_serial
+            .map(std::ptr::from_ref)
+            .unwrap_or(std::ptr::null());
+        let code = unsafe {
+            eb_scrubber_step_next(
+                self.pointer.as_ptr(),
+                serial_ptr,
+                request_serial,
+                rgba.as_mut_ptr(),
+                rgba.len(),
+                &mut out_pts,
+            )
+        };
+        if code < 0 {
+            Err(map_clip_error(code, &self.cancel))
+        } else {
+            Ok(out_pts)
+        }
+    }
+
+    pub(crate) fn step_prev(
+        &mut self,
+        current_pts: i64,
+        prev_keyframe_pts: i64,
+        latest_serial: Option<&std::sync::atomic::AtomicU64>,
+        request_serial: u64,
+        rgba: &mut [u8],
+    ) -> Result<i64> {
+        let mut out_pts = 0i64;
+        let serial_ptr = latest_serial
+            .map(std::ptr::from_ref)
+            .unwrap_or(std::ptr::null());
+        let code = unsafe {
+            eb_scrubber_step_prev(
+                self.pointer.as_ptr(),
+                current_pts,
+                prev_keyframe_pts,
+                serial_ptr,
+                request_serial,
+                rgba.as_mut_ptr(),
+                rgba.len(),
+                &mut out_pts,
+            )
+        };
+        if code < 0 {
+            Err(map_clip_error(code, &self.cancel))
+        } else {
+            Ok(out_pts)
+        }
+    }
+}
+
+impl Drop for NativeScrubber {
+    fn drop(&mut self) {
+        unsafe { eb_scrubber_close(self.pointer.as_ptr()) };
+    }
 }

@@ -1,5 +1,8 @@
 //! Local-file decode and lossless prototype encoding through a narrow FFmpeg adapter.
 
+pub mod atomic_fs;
+pub mod clip_index;
+pub mod clip_worker;
 mod codec_process;
 mod delivery;
 #[allow(unsafe_code)]
@@ -52,6 +55,14 @@ pub enum Error {
     SourceChanged(String),
     #[error("document: {0}")]
     Document(#[from] editbay_core::Error),
+    #[error("output already exists: {0}")]
+    Exists(std::path::PathBuf),
+    #[error("stream copy unsupported: {0}")]
+    StreamCopyUnsupported(String),
+    #[error("disk full: {0}")]
+    DiskFull(String),
+    #[error("scrub request preempted by newer timestamp")]
+    Preempted,
 }
 pub type Result<T> = std::result::Result<T, Error>;
 

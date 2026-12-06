@@ -17,116 +17,18 @@
 #include <libswscale/swscale.h>
 #include <libswresample/swresample.h>
 #include "color_metadata.h"
+#include "eb_input.h"
 
-typedef struct EBCancel { atomic_int requested; } EBCancel;
-_Static_assert(ATOMIC_INT_LOCK_FREE == 2, "Cancellation requires lock-free integer atomics");
-
-EBCancel *eb_cancel_create(void) {
-    EBCancel *cancel = calloc(1, sizeof(*cancel));
-    if (cancel) atomic_init(&cancel->requested, 0);
-    return cancel;
+static inline int interrupted(void *opaque) {
+    return eb_input_interrupted(opaque);
 }
 
-void eb_cancel_destroy(EBCancel *cancel) { free(cancel); }
-void eb_cancel_request(EBCancel *cancel) { atomic_store(&cancel->requested, 1); }
-int eb_cancelled(EBCancel *cancel) { return atomic_load(&cancel->requested); }
-
-typedef struct {
-    AVFormatContext *format;
-    AVIOContext *io;
-    int descriptor;
-    int64_t position;
-    EBCancel *cancel;
-} EBInput;
-
-static int interrupted(void *opaque) {
-    EBInput *input = opaque;
-    return eb_cancelled(input->cancel);
+static inline void input_close(EBInput *input) {
+    eb_input_close(input);
 }
 
-static int read_bytes(void *opaque, uint8_t *bytes, int length) {
-    EBInput *input = opaque;
-    if (interrupted(input)) return AVERROR_EXIT;
-    ssize_t count;
-    do { count = pread(input->descriptor, bytes, length, input->position); }
-    while (count < 0 && errno == EINTR && !interrupted(input));
-    if (count < 0) return AVERROR(errno);
-    if (!count) return AVERROR_EOF;
-    input->position += count;
-    return (int)count;
-}
-
-static int64_t seek_input(void *opaque, int64_t offset, int whence) {
-    EBInput *input = opaque;
-    struct stat info;
-    if (interrupted(input)) return AVERROR_EXIT;
-    if (fstat(input->descriptor, &info)) return AVERROR(errno);
-    if (whence == AVSEEK_SIZE) return info.st_size;
-    whence &= ~AVSEEK_FORCE;
-    int64_t base = whence == SEEK_SET ? 0 : whence == SEEK_CUR ? input->position :
-        whence == SEEK_END ? info.st_size : -1;
-    if (base < 0 || (offset > 0 && base > INT64_MAX - offset) ||
-        (offset < 0 && offset < -base)) return AVERROR(EINVAL);
-    input->position = base + offset;
-    return input->position;
-}
-
-static int reject_secondary(AVFormatContext *context, AVIOContext **io,
-    const char *url, int flags, AVDictionary **options) {
-    (void)context; (void)io; (void)url; (void)flags; (void)options;
-    return AVERROR(EACCES);
-}
-
-static void input_close(EBInput *input) {
-    avformat_close_input(&input->format);
-    if (input->io) {
-        av_freep(&input->io->buffer);
-        avio_context_free(&input->io);
-    }
-    if (input->descriptor >= 0) close(input->descriptor);
-}
-
-static int input_open(EBInput *input, int descriptor, const char *label, EBCancel *cancel) {
-    struct stat info;
-    input->descriptor = -1;
-    input->cancel = cancel;
-    if (eb_cancelled(cancel)) return AVERROR_EXIT;
-    if (fstat(descriptor, &info) || !S_ISREG(info.st_mode)) return AVERROR(EINVAL);
-    input->descriptor = fcntl(descriptor, F_DUPFD_CLOEXEC, 0);
-    if (input->descriptor < 0) return AVERROR(errno);
-    input->format = avformat_alloc_context();
-    if (!input->format) return AVERROR(ENOMEM);
-    unsigned char *buffer = av_malloc(32768);
-    if (!buffer) return AVERROR(ENOMEM);
-    input->io = avio_alloc_context(buffer, 32768, 0, input, read_bytes, NULL, seek_input);
-    if (!input->io) { av_free(buffer); return AVERROR(ENOMEM); }
-    input->format->pb = input->io;
-    input->format->flags |= AVFMT_FLAG_CUSTOM_IO;
-    input->format->opaque = input;
-    input->format->io_open = reject_secondary;
-    input->format->interrupt_callback = (AVIOInterruptCB){interrupted, input};
-    input->format->max_streams = 256;
-    input->format->max_index_size = 16 * 1024 * 1024;
-    input->format->probesize = 8 * 1024 * 1024;
-    input->format->max_analyze_duration = 5 * AV_TIME_BASE;
-    AVDictionary *options = NULL;
-    av_dict_set(&options, "protocol_whitelist", "file", 0);
-    av_dict_set(&options, "format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi,mxf,mpegts,mpeg,mp3,wav,flac,ogg,aac,aiff,image2pipe,png_pipe,jpeg_pipe,tiff_pipe,webp_pipe,exr_pipe,bmp_pipe,gif", 0);
-    int ret = avformat_open_input(&input->format, label, NULL, &options);
-    av_dict_free(&options);
-    if (ret < 0) return ret;
-    if (input->format->iformat->flags & AVFMT_NOFILE) return AVERROR(EACCES);
-    unsigned int count = input->format->nb_streams;
-    AVDictionary **decode_options = av_calloc(count ? count : 1, sizeof(*decode_options));
-    if (!decode_options) return AVERROR(ENOMEM);
-    for (unsigned int i = 0; i < count; i++) {
-        av_dict_set(&decode_options[i], "max_pixels", "67108864", 0);
-        av_dict_set(&decode_options[i], "threads", "2", 0);
-    }
-    ret = avformat_find_stream_info(input->format, decode_options);
-    for (unsigned int i = 0; i < count; i++) av_dict_free(&decode_options[i]);
-    av_free(decode_options);
-    return ret;
+static inline int input_open(EBInput *input, int descriptor, const char *label, EBCancel *cancel) {
+    return eb_input_open(input, descriptor, label, cancel);
 }
 
 typedef struct {
