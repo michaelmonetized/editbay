@@ -11,6 +11,7 @@ use std::{
     process::ExitCode,
 };
 mod captions;
+mod clip;
 mod exchange;
 mod job;
 
@@ -23,12 +24,21 @@ struct TimelineRequest {
 
 const HELP: &str = "EditBay native media editor
 
-Usage:
-  editbay exchange-import SOURCE NEW_PROJECT FORMAT [OPTIONS_JSON]
-  editbay exchange-export FILE COMPOSITION_ID NEW_FILE FORMAT
-  editbay relink FILE ASSET_ID MOVED_ORIGINAL
-  editbay captions-import FILE COMPOSITION_ID SOURCE_SRT_OR_VTT
-  editbay captions-export FILE TRACK_ID NEW_SRT_OR_VTT
+Native Workspace (GUI):
+  editbay
+  editbay PROJECT.editbay
+  editbay VIDEO_FILE
+
+Clip Extraction & Kdenlive Hand-Off:
+  editbay clip-index SOURCE [--stream N] [--cache-dir DIR]
+  editbay clip-seek SOURCE TIMESTAMP_MS [--stream N] [--exact] [--cache-dir DIR]
+  editbay clip-marks list FILE [SOURCE_PATH]
+  editbay clip-marks add FILE SOURCE_PATH START_TICK END_TICK TIMEBASE_NUM TIMEBASE_DEN NAME [--mode auto|copy|accurate] [--stream N] [--color 0..8] [--notes TEXT]
+  editbay clip-marks split FILE MARK_ID AT_TICK
+  editbay clip-marks remove FILE MARK_ID
+  editbay clip-export FILE OUT_DIR [--source PATH] [--mode auto|copy|accurate] [--jobs N] [--cache-dir DIR] [--kdenlive] [--markers-only]
+
+Project & Timeline:
   editbay new FILE NAME
   editbay info FILE
   editbay rename FILE NAME
@@ -39,6 +49,15 @@ Usage:
   editbay clips FILE COMPOSITION_ID
   editbay migrate SOURCE NEW_FILE
   editbay frame-plan FILE COMPOSITION_ID FRAME
+
+Editorial Exchange & Captions:
+  editbay exchange-import SOURCE NEW_PROJECT FORMAT [OPTIONS_JSON]
+  editbay exchange-export FILE COMPOSITION_ID NEW_FILE FORMAT
+  editbay relink FILE ASSET_ID MOVED_ORIGINAL
+  editbay captions-import FILE COMPOSITION_ID SOURCE_SRT_OR_VTT
+  editbay captions-export FILE TRACK_ID NEW_SRT_OR_VTT
+
+Media & Delivery:
   editbay probe-media SOURCE
   editbay delivery-formats
   editbay ingest FILE SOURCE STREAM_INDICES
@@ -47,10 +66,13 @@ Usage:
   editbay export FILE COMPOSITION_ID NEW_MOV [SAMPLE_RATE]
   editbay export-range FILE COMPOSITION_ID NEW_MOV START_FRAME END_FRAME [SAMPLE_RATE]
   editbay export-profile FILE COMPOSITION_ID NEW_FILE lossless_mov|lossless16_mov|h264_mp4|prores_mov|dnxhr_hqx_mov|dnxhr_hqx_mxf|hevc_main10_mp4|hevc_main_mp4|vp9_profile2_webm [SAMPLE_RATE [START_FRAME END_FRAME]]
+
+Recovery & Meta:
   editbay checkpoint FILE RECOVERY_DIRECTORY
   editbay recoveries RECOVERY_DIRECTORY
   editbay recover CHECKPOINT NEW_FILE
-  editbay --version
+  editbay help [COMMAND]
+  editbay --version | -V
 
 The same document and commands drive the native editor and this CLI.
 New/recovered files never overwrite an existing file. Recovery keeps the original.
@@ -198,8 +220,16 @@ fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
         ("archive", 3) => print(
             serde_json::json!({"project": editbay_core::archive_project(&load(Path::new(&args[1]))?, Path::new(&args[2]))?}),
         )?,
-        ("--help" | "-h", 0 | 1) => print!("{HELP}"),
-        ("--version", 1) => println!("editbay {}", env!("CARGO_PKG_VERSION")),
+        ("clip-index" | "clip-seek" | "clip-marks" | "clip-export", _) => clip::run(args)?,
+        ("help", 1) | ("--help" | "-h", 0 | 1) => print!("{HELP}"),
+        ("help", 2) => match args[1].to_str() {
+            Some("clip-index") => print!("{}", clip::CLIP_INDEX_HELP),
+            Some("clip-seek") => print!("{}", clip::CLIP_SEEK_HELP),
+            Some("clip-marks") => print!("{}", clip::CLIP_MARKS_HELP),
+            Some("clip-export") => print!("{}", clip::CLIP_EXPORT_HELP),
+            _ => print!("{HELP}"),
+        },
+        ("--version" | "-V", 1) => println!("editbay {}", env!("CARGO_PKG_VERSION")),
         ("new", 3) => {
             let project = Project::new(name(&args[2])?)?;
             save_new(&project, Path::new(&args[1]))?;
@@ -402,6 +432,15 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("editbay picture worker: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--clip-worker")) {
+        return match editbay_media::clip_worker::serve() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("editbay clip worker: {error}");
                 ExitCode::FAILURE
             }
         };
