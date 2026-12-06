@@ -26,6 +26,8 @@ pub struct Palette {
     pub accent: Color32,
     pub error: Color32,
     pub warning: Color32,
+    pub success: Color32,
+    pub progress_fill: Color32,
     pub dark: bool,
 }
 
@@ -35,8 +37,67 @@ impl Default for Palette {
     }
 }
 
+/// WCAG 2.1 relative luminance in `0.0..=1.0`.
+pub fn relative_luminance(c: Color32) -> f32 {
+    let lin = |channel: u8| {
+        let s = f32::from(channel) / 255.0;
+        if s <= 0.04045 {
+            s / 12.92
+        } else {
+            ((s + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// WCAG 2.1 contrast ratio in `1.0..=21.0`.
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let la = relative_luminance(a);
+    let lb = relative_luminance(b);
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+/// Adjust `fg` toward white (on dark surfaces) or black (on light surfaces) until
+/// it meets at least `min_ratio` against every surface in `surfaces`.
+fn ensure_contrast(fg: Color32, surfaces: &[Color32], min_ratio: f32, dark: bool) -> Color32 {
+    let meets = |c: Color32| {
+        surfaces
+            .iter()
+            .all(|&bg| contrast_ratio(c, bg) >= min_ratio)
+    };
+    if meets(fg) {
+        return fg;
+    }
+    let primary_target = if dark { Color32::WHITE } else { Color32::BLACK };
+    let secondary_target = if dark { Color32::BLACK } else { Color32::WHITE };
+    for target in [primary_target, secondary_target] {
+        for step in 1..=64 {
+            let t = step as f32 / 64.0;
+            let candidate = mix(fg, target, t);
+            if meets(candidate) {
+                return candidate;
+            }
+        }
+    }
+    // Pick whichever extreme maximizes worst-case contrast.
+    let min_white = surfaces
+        .iter()
+        .map(|&bg| contrast_ratio(Color32::WHITE, bg))
+        .fold(f32::INFINITY, f32::min);
+    let min_black = surfaces
+        .iter()
+        .map(|&bg| contrast_ratio(Color32::BLACK, bg))
+        .fold(f32::INFINITY, f32::min);
+    if min_white >= min_black {
+        Color32::WHITE
+    } else {
+        Color32::BLACK
+    }
+}
+
 impl Palette {
-    /// Derive quiet application surfaces from an Omarchy color file.
+    /// Derive quiet, WCAG-legible application surfaces from an Omarchy color file.
     /// `text` contains desktop key/value colors. Returns no palette when its
     /// required background or foreground is invalid, retaining the last good theme.
     pub fn parse(text: &str) -> Option<Self> {
@@ -55,12 +116,8 @@ impl Palette {
             .collect();
         let get = |keys: &[&str]| keys.iter().find_map(|key| colors.get(key).copied());
         let background = get(&["background", "base", "bg"])?;
-        let foreground = get(&["foreground", "text", "fg"])?;
-        let accent = get(&["accent", "blue", "color4"]).unwrap_or(foreground);
-        let dark = 0.2126 * f32::from(background.r())
-            + 0.7152 * f32::from(background.g())
-            + 0.0722 * f32::from(background.b())
-            < 140.0;
+        let raw_foreground = get(&["foreground", "text", "fg"])?;
+        let dark = relative_luminance(background) < 0.25;
         let toward = if dark { Color32::WHITE } else { Color32::BLACK };
         let panel = mix(
             background,
@@ -77,26 +134,69 @@ impl Palette {
             )),
             0.55,
         );
+        let hover = mix(widget, toward, 0.08);
         let extreme = get(&["darker_background", "crust"]).unwrap_or(mix(
             background,
             if dark { Color32::BLACK } else { Color32::WHITE },
             if dark { 0.25 } else { 0.12 },
         ));
+        let canvas = mix(background, extreme, 0.6);
+
+        let text_surfaces = [background, panel, widget, hover];
+        let foreground = ensure_contrast(raw_foreground, &text_surfaces, 4.5, dark);
+        let muted = ensure_contrast(mix(foreground, background, 0.34), &text_surfaces, 4.5, dark);
+        let border = ensure_contrast(mix(panel, foreground, 0.32), &[panel, widget], 3.0, dark);
+
+        let raw_accent = get(&["accent", "blue", "color4"]).unwrap_or(foreground);
+        let accent = ensure_contrast(raw_accent, &text_surfaces, 4.5, dark);
+
+        let raw_error = get(&["red", "color1"]).unwrap_or(if dark {
+            Color32::from_rgb(243, 139, 168)
+        } else {
+            Color32::from_rgb(194, 24, 58)
+        });
+        let error = ensure_contrast(raw_error, &text_surfaces, 4.5, dark);
+
+        let raw_warning = get(&["yellow", "orange", "color3"]).unwrap_or(if dark {
+            Color32::from_rgb(249, 226, 175)
+        } else {
+            Color32::from_rgb(138, 83, 0)
+        });
+        let warning = ensure_contrast(raw_warning, &text_surfaces, 4.5, dark);
+
+        let raw_success = get(&["green", "color2"]).unwrap_or(if dark {
+            Color32::from_rgb(166, 227, 161)
+        } else {
+            Color32::from_rgb(27, 110, 53)
+        });
+        let success = ensure_contrast(raw_success, &text_surfaces, 4.5, dark);
+
+        let progress_fill = ensure_contrast(raw_accent, &[canvas, panel], 3.0, dark);
+
         Some(Self {
             background,
             panel,
             widget,
-            hover: mix(widget, toward, 0.08),
-            canvas: mix(background, extreme, 0.6),
+            hover,
+            canvas,
             foreground,
-            muted: mix(foreground, background, 0.38),
-            border: mix(panel, foreground, 0.10),
+            muted,
+            border,
             accent,
-            error: get(&["red", "color1"]).unwrap_or(Color32::from_rgb(243, 139, 168)),
-            warning: get(&["yellow", "orange", "color3"])
-                .unwrap_or(Color32::from_rgb(249, 226, 175)),
+            error,
+            warning,
+            success,
+            progress_fill,
             dark,
         })
+    }
+
+    pub fn active_fill(self) -> Color32 {
+        mix(self.widget, self.accent, 0.24)
+    }
+
+    pub fn selected_fill(self) -> Color32 {
+        mix(self.widget, self.accent, 0.28)
     }
 
     /// Apply the native hierarchy shared with Omadesign.
@@ -117,9 +217,8 @@ impl Palette {
         visuals.faint_bg_color = self.widget;
         visuals.window_stroke = Stroke::new(1., self.border);
         visuals.window_corner_radius = egui::CornerRadius::same(10);
-        visuals.selection.bg_fill =
-            Color32::from_rgba_unmultiplied(self.accent.r(), self.accent.g(), self.accent.b(), 25);
-        visuals.selection.stroke = Stroke::new(1., self.accent);
+        visuals.selection.bg_fill = self.selected_fill();
+        visuals.selection.stroke = Stroke::new(1.5, self.accent);
         visuals.hyperlink_color = self.accent;
         visuals.warn_fg_color = self.warning;
         visuals.error_fg_color = self.error;
@@ -137,7 +236,11 @@ impl Palette {
             widget.corner_radius = egui::CornerRadius::same(6);
         }
         visuals.widgets.hovered.bg_fill = self.hover;
-        visuals.widgets.active.bg_fill = mix(self.widget, self.accent, 0.18);
+        visuals.widgets.hovered.weak_bg_fill = self.hover;
+        visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, self.border);
+        visuals.widgets.active.bg_fill = self.active_fill();
+        visuals.widgets.active.weak_bg_fill = self.active_fill();
+        visuals.widgets.active.bg_stroke = Stroke::new(1.5, self.accent);
         visuals.widgets.noninteractive.bg_stroke = Stroke::new(1., self.border);
         ctx.set_theme(if self.dark {
             egui::ThemePreference::Dark
@@ -155,7 +258,7 @@ impl Palette {
                 style.animation_time = 0.10;
                 style.spacing.item_spacing = egui::vec2(6., 6.);
                 style.spacing.button_padding = egui::vec2(9., 5.);
-                style.spacing.interact_size = egui::vec2(26., 26.);
+                style.spacing.interact_size = egui::vec2(28., 28.);
                 style.spacing.icon_width = 14.;
                 style.spacing.indent = 12.;
                 style.spacing.scroll = egui::style::ScrollStyle::thin();
@@ -175,7 +278,11 @@ impl Palette {
 }
 
 fn mix(a: Color32, b: Color32, amount: f32) -> Color32 {
-    let component = |a: u8, b: u8| (f32::from(a) * (1. - amount) + f32::from(b) * amount) as u8;
+    let component = |a: u8, b: u8| {
+        (f32::from(a) * (1. - amount) + f32::from(b) * amount)
+            .round()
+            .clamp(0.0, 255.0) as u8
+    };
     Color32::from_rgb(
         component(a.r(), b.r()),
         component(a.g(), b.g()),
@@ -314,4 +421,59 @@ fn install_fonts(ctx: &egui::Context, bytes: Option<Vec<u8>>) {
         .families
         .insert(FontFamily::Name("phosphor".into()), vec!["phosphor".into()]);
     ctx.set_fonts(fonts);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn assert_wcag(name: &str, p: Palette) {
+        for (surf_name, bg) in [
+            ("background", p.background),
+            ("panel", p.panel),
+            ("widget", p.widget),
+            ("hover", p.hover),
+        ] {
+            for (fg_name, fg) in [
+                ("foreground", p.foreground),
+                ("muted", p.muted),
+                ("accent", p.accent),
+                ("error", p.error),
+                ("warning", p.warning),
+                ("success", p.success),
+            ] {
+                let ratio = contrast_ratio(fg, bg);
+                assert!(
+                    ratio >= 4.5,
+                    "{name}: {fg_name} on {surf_name} failed WCAG AA ({ratio:.2} < 4.5)"
+                );
+            }
+        }
+        assert!(
+            contrast_ratio(p.border, p.panel) >= 3.0,
+            "{name}: border on panel contrast < 3.0"
+        );
+        assert!(
+            contrast_ratio(p.progress_fill, p.canvas) >= 3.0,
+            "{name}: progress_fill on canvas contrast < 3.0"
+        );
+    }
+
+    #[test]
+    fn wcag_contrast_holds_for_dark_light_and_adversarial_omarchy_themes() {
+        assert_wcag("default_dark", Palette::default());
+        let light = Palette::parse(
+            "background='#f8f9fa'\nforeground='#212529'\naccent='#f9e2af'\nred='#f38ba8'\nyellow='#f9e2af'\ngreen='#a6e3a1'",
+        )
+        .unwrap();
+        assert!(!light.dark);
+        assert_wcag("light_pastel", light);
+
+        let dark_low = Palette::parse(
+            "background='#14161a'\nforeground='#404552'\naccent='#2a2f3a'\nred='#662222'\nyellow='#554400'\ngreen='#114422'",
+        )
+        .unwrap();
+        assert!(dark_low.dark);
+        assert_wcag("dark_low_contrast", dark_low);
+    }
 }

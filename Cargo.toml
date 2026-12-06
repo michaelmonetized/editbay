@@ -32,7 +32,7 @@ libc = "0.2"
 schemars = { version = "1", features = ["uuid1"] }
 rmcp = { version = "=3.5.0", default-features = false, features = ["macros", "server", "transport-io"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
-eframe = { version = "=0.36.1", default-features = false, features = ["default_fonts", "wayland", "x11", "wgpu"] }
+eframe = { version = "=0.36.1", default-features = false, features = ["accesskit", "default_fonts", "wayland", "x11", "wgpu"] }
 
 [patch.crates-io]
 cpal = { path = "vendor/cpal" }

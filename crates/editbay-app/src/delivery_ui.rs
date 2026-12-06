@@ -201,7 +201,7 @@ impl DeliveryPane {
             });
             let availability = choice.format.availability();
             if availability.status != "available" {
-                ui.colored_label(egui::Color32::YELLOW, availability.reason);
+                ui.colored_label(ui.visuals().warn_fg_color, availability.reason);
             }
             ui.add_space(8.);
             let whole = ui.radio_value(&mut choice.full, true, "Full sequence");
@@ -261,6 +261,11 @@ impl DeliveryPane {
             self.choice = None;
         }
         None
+    }
+
+    /// Inspect whether the export options modal is open.
+    pub fn modal_open(&self) -> bool {
+        self.choice.is_some()
     }
 
     /// Inspect whether rendering, verification or worker retirement is active.
@@ -447,7 +452,12 @@ impl DeliveryPane {
                                 Phase::VerifyingFile | Phase::Publishing | Phase::Complete => 0.99,
                                 Phase::Preparing => 0.,
                             };
-                            ui.add(egui::ProgressBar::new(fraction).show_percentage());
+                            let pct = (fraction * 100.0).round() as u32;
+                            ui.add(
+                                egui::ProgressBar::new(fraction)
+                                    .fill(ui.visuals().selection.stroke.color)
+                                    .text(format!("{pct}%")),
+                            );
                         }
                         let cancel = ui.add_enabled(job.control.cancellable(), egui::Button::new("Cancel export"));
                         preview.observe_control(&format!("cancel-export:{}", job.id), &cancel, ui);

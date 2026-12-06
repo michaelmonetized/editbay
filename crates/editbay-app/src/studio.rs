@@ -4,6 +4,7 @@ use crate::{
     catalog::{CatalogEvent, CatalogScan, DocumentEntry, ProjectFolder},
     delivery_ui::DeliveryPane,
     diagnostics::Diagnostics,
+    icons,
     media_ui::MediaPane,
     preferences::{PreferenceStore, Preferences, Startup},
     preview::PreviewPane,
@@ -12,10 +13,10 @@ use crate::{
     workspace::{DocumentOwner, Workspace},
 };
 use editbay_core::{DocumentCommand, DocumentVersion, Project};
-use eframe::egui::{self, Align2, FontFamily, FontId, RichText, Sense, Stroke, Ui, vec2};
+use eframe::egui::{self, Align2, FontId, RichText, Sense, Stroke, Ui, vec2};
 use std::{
-    collections::{HashMap, HashSet},
-    path::PathBuf,
+    collections::{HashMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
     sync::{
         Arc,
         mpsc::{self, Receiver},
@@ -24,8 +25,30 @@ use std::{
 };
 use uuid::Uuid;
 
+const MAX_ERROR_NOTICES: usize = 6;
+
+const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "mov", "webm", "m4v", "ts", "m2ts", "avi", "mxf", "mpg", "mpeg", "flv", "ogv",
+];
+
+#[derive(Debug, Clone)]
+pub struct ErrorNotice {
+    pub id: u64,
+    pub title: String,
+    pub detail: String,
+    pub path: Option<PathBuf>,
+}
+
+pub fn is_video_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .is_some_and(|ext| VIDEO_EXTENSIONS.contains(&ext.as_str()))
+}
+
 enum DialogAction {
     Open,
+    OpenVideo,
     Delivery {
         owner: DocumentOwner,
         request: editbay_delivery::DeliveryRequest,
@@ -112,6 +135,9 @@ pub struct Studio {
     recovery_preview: Option<PathBuf>,
     manual: bool,
     message: Option<String>,
+    errors: VecDeque<ErrorNotice>,
+    next_error_id: u64,
+    pending_video_opens: VecDeque<PathBuf>,
     diagnostics: Option<Diagnostics>,
     frame_started: Instant,
 }
@@ -133,7 +159,6 @@ impl Studio {
         let preferences = PreferenceStore::new(state.join("workspace.json"), ctx.clone());
         let explicit_paths = !paths.is_empty();
         let mut workspace = Workspace::new(state.join("recovery"), ctx.clone());
-        workspace.open(paths);
         let mut message = workspace.refresh_recoveries().err();
         let dialog_runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
@@ -158,7 +183,7 @@ impl Studio {
             Ok(scan) => (Some(scan), None),
             Err(error) => (None, Some(error.to_string())),
         };
-        Self {
+        let mut studio = Self {
             workspace,
             theme,
             home,
@@ -204,8 +229,100 @@ impl Studio {
             recovery_preview: None,
             manual: false,
             message,
+            errors: VecDeque::new(),
+            next_error_id: 1,
+            pending_video_opens: VecDeque::new(),
             diagnostics,
             frame_started: Instant::now(),
+        };
+        if !paths.is_empty() {
+            studio.classify_and_open_paths(paths, &ctx);
+        }
+        studio
+    }
+
+    /// Push a bounded, non-clobbered error notice shown above both Welcome and Document views.
+    pub fn push_error(
+        &mut self,
+        title: impl Into<String>,
+        detail: impl Into<String>,
+        path: Option<PathBuf>,
+    ) {
+        let id = self.next_error_id;
+        self.next_error_id = self.next_error_id.saturating_add(1);
+        while self.errors.len() >= MAX_ERROR_NOTICES {
+            self.errors.pop_front();
+        }
+        self.errors.push_back(ErrorNotice {
+            id,
+            title: title.into(),
+            detail: detail.into(),
+            path,
+        });
+    }
+
+    /// Return true whenever any modal dialog, file chooser, or blocking overlay is open.
+    pub fn modal_active(&self) -> bool {
+        self.create_name.is_some()
+            || self.rename.is_some()
+            || self.close_guard.is_some()
+            || self.dialog.is_some()
+            || self.manual
+            || self.settings.is_some()
+            || self.bank.opened
+            || self.recovery_preview.is_some()
+            || self.message.is_some()
+            || self.delivery.modal_open()
+    }
+
+    /// Classify CLI, file-chooser, or drag-and-drop paths into EditBay projects vs videos,
+    /// surfacing clear actionable error notices for unreadable or unsupported files.
+    pub fn classify_and_open_paths(&mut self, paths: Vec<PathBuf>, _ctx: &egui::Context) {
+        let mut projects = Vec::new();
+        for path in paths {
+            let meta = match std::fs::metadata(&path) {
+                Ok(m) => m,
+                Err(err) => {
+                    self.push_error(
+                        "Could not open file",
+                        format!("{}: {err}", path.display()),
+                        Some(path),
+                    );
+                    continue;
+                }
+            };
+            if !meta.is_file() {
+                self.push_error(
+                    "Expected a file",
+                    format!("{} is not a regular file", path.display()),
+                    Some(path),
+                );
+                continue;
+            }
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_default();
+            if ext == "editbay" {
+                projects.push(path);
+            } else if is_video_path(&path) {
+                self.pending_video_opens.push_back(path);
+            } else {
+                self.push_error(
+                    "Unsupported file type",
+                    format!(
+                        "{}: drop an .editbay project or a video recording (mp4, mkv, mov, webm, ts, avi, mxf)",
+                        path.file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                    ),
+                    Some(path),
+                );
+            }
+        }
+        if !projects.is_empty() {
+            self.workspace.open(projects);
         }
     }
 
@@ -289,21 +406,25 @@ impl Studio {
                 }
             }
         }
-        if let Some(error) = self.workspace.errors.pop_front() {
-            self.message = Some(error);
+        while let Some(error) = self.workspace.errors.pop_front() {
+            self.push_error("Workspace error", error, None);
         }
         if let Some(receiver) = &self.dialog {
             match receiver.try_recv() {
                 Ok(result) => {
                     self.dialog = None;
                     if let Some(error) = result.error {
-                        self.message = Some(error);
+                        self.push_error("File chooser error", error, None);
                         self.close_after_save = false;
                     }
                     if let Some(path) = result.paths.first() {
                         let outcome = match result.action {
                             DialogAction::Open => {
-                                self.workspace.open(result.paths);
+                                self.classify_and_open_paths(result.paths, ctx);
+                                Ok(())
+                            }
+                            DialogAction::OpenVideo => {
+                                self.classify_and_open_paths(result.paths, ctx);
                                 Ok(())
                             }
                             DialogAction::Delivery { owner, request } => self.delivery.start(
@@ -623,6 +744,16 @@ impl Studio {
                             .map(|file| file.path().to_path_buf())
                             .collect();
                     }
+                    if matches!(action, DialogAction::OpenVideo) {
+                        return dialog
+                            .set_title("Open video recording for clip extraction")
+                            .add_filter("Video recordings", VIDEO_EXTENSIONS)
+                            .pick_file()
+                            .await
+                            .into_iter()
+                            .map(|file| file.path().to_path_buf())
+                            .collect();
+                    }
                     let dialog = dialog.add_filter("EditBay project", &["editbay"]);
                     if matches!(action, DialogAction::Open) {
                         dialog
@@ -745,14 +876,7 @@ impl Studio {
         {
             diagnostics.record("history_shortcut", serde_json::json!({"events":history_events,"text_focused":ctx.text_edit_focused(),"focus":ctx.memory(|memory|memory.focused().map(|id|format!("{id:?}"))),"create":self.create_name.is_some(),"rename":self.rename.is_some(),"close_guard":self.close_guard.is_some(),"dialog":self.dialog.is_some(),"settings":self.settings.is_some(),"manual":self.manual,"bank":self.bank.opened}));
         }
-        if self.create_name.is_some()
-            || self.rename.is_some()
-            || self.close_guard.is_some()
-            || self.dialog.is_some()
-            || self.manual
-            || self.settings.is_some()
-            || self.bank.opened
-        {
+        if self.modal_active() {
             return;
         }
         let pressed = |key, shift| {
@@ -770,9 +894,15 @@ impl Studio {
         let shortcuts = self.preferences.current.shortcuts.clone();
         let key =
             |letter: char| egui::Key::from_name(&letter.to_string()).expect("validated shortcut");
+        // User-configured shortcuts always take precedence over clip-workflow defaults.
+        let shift_o_claimed = (shortcuts.save.eq_ignore_ascii_case(&'O'))
+            || (shortcuts.redo_shift && shortcuts.redo.eq_ignore_ascii_case(&'O'));
         if pressed(key(shortcuts.new_project), false) {
             self.create_name = Some("Untitled project".into());
             self.focus_name = true;
+        }
+        if !shift_o_claimed && pressed(egui::Key::O, true) {
+            self.choose(DialogAction::OpenVideo, "", ctx);
         }
         if pressed(key(shortcuts.open), false) {
             self.choose(DialogAction::Open, "", ctx);
@@ -952,7 +1082,19 @@ impl Studio {
                             self.workspace.active = Some(id);
                             self.welcome = false;
                         }
-                        if icon(ui, "\u{E4F6}", "Close project").clicked() {
+                        let close_label = format!("Close project {name}");
+                        let pal = self.theme.palette;
+                        if icons::icon_button(
+                            ui,
+                            &pal,
+                            icons::CLOSE,
+                            &close_label,
+                            &close_label,
+                            None,
+                            true,
+                        )
+                        .clicked()
+                        {
                             self.request_close(id, &ctx);
                         }
                     }
@@ -1075,7 +1217,18 @@ impl Studio {
                     self.message = Some(error);
                 }
             }
-            if icon(ui, "\u{E094}", "Refresh catalog").clicked() {
+            let pal = self.theme.palette;
+            if icons::icon_button(
+                ui,
+                &pal,
+                icons::REFRESH,
+                "Refresh catalog",
+                "Refresh catalog",
+                None,
+                true,
+            )
+            .clicked()
+            {
                 self.rescan();
                 let _ = self.workspace.refresh_recoveries();
             }
@@ -2047,6 +2200,106 @@ impl Studio {
                 });
         }
     }
+    fn render_error_banner(&mut self, ui: &mut Ui) {
+        if self.errors.is_empty() {
+            return;
+        }
+        let pal = self.theme.palette;
+        let mut dismiss_id = None;
+        for notice in &self.errors {
+            egui::Frame::new()
+                .fill(pal.panel)
+                .stroke(Stroke::new(1.5, pal.error))
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (icon_rect, _) = ui.allocate_exact_size(vec2(18., 18.), Sense::hover());
+                        icons::paint_glyph(ui, icon_rect.center(), icons::WARNING, 15.0, pal.error);
+                        ui.vertical(|ui| {
+                            ui.colored_label(pal.error, RichText::new(&notice.title).strong());
+                            ui.label(&notice.detail);
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let label = format!("Dismiss error: {}", notice.title);
+                            if icons::icon_button(
+                                ui,
+                                &pal,
+                                icons::CLOSE,
+                                &label,
+                                "Dismiss notice",
+                                None,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                dismiss_id = Some(notice.id);
+                            }
+                        });
+                    });
+                });
+            ui.add_space(4.0);
+        }
+        if let Some(id) = dismiss_id {
+            self.errors.retain(|e| e.id != id);
+        }
+    }
+
+    fn render_drop_overlay(&self, ctx: &egui::Context) {
+        let hovered_count = ctx.input(|i| i.raw.hovered_files.len());
+        if hovered_count == 0 {
+            return;
+        }
+        let pal = self.theme.palette;
+        let screen = ctx.content_rect();
+        egui::Area::new(egui::Id::new("drop-files-overlay"))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                ui.allocate_exact_size(screen.size(), Sense::hover());
+                let scrim = egui::Color32::from_rgba_unmultiplied(
+                    pal.background.r(),
+                    pal.background.g(),
+                    pal.background.b(),
+                    220,
+                );
+                ui.painter().rect_filled(screen, 0.0, scrim);
+                let box_rect = egui::Rect::from_center_size(screen.center(), vec2(420.0, 140.0));
+                ui.painter().rect(
+                    box_rect,
+                    egui::CornerRadius::same(12),
+                    pal.panel,
+                    Stroke::new(2.0, pal.accent),
+                    egui::StrokeKind::Inside,
+                );
+                icons::paint_glyph(
+                    ui,
+                    box_rect.center_top() + vec2(0.0, 38.0),
+                    icons::FOLDER_OPEN,
+                    28.0,
+                    pal.accent,
+                );
+                ui.painter().text(
+                    box_rect.center() + vec2(0.0, 8.0),
+                    Align2::CENTER_CENTER,
+                    if hovered_count == 1 {
+                        "Drop video recording or .editbay project"
+                    } else {
+                        "Drop video recordings or .editbay projects"
+                    },
+                    FontId::proportional(15.0),
+                    pal.foreground,
+                );
+                ui.painter().text(
+                    box_rect.center_bottom() - vec2(0.0, 24.0),
+                    Align2::CENTER_CENTER,
+                    "MP4 · MKV · MOV · WebM · TS · AVI · MXF · .editbay",
+                    FontId::proportional(12.0),
+                    pal.muted,
+                );
+            });
+    }
 }
 
 impl eframe::App for Studio {
@@ -2068,6 +2321,14 @@ impl eframe::App for Studio {
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
         self.frame_started = Instant::now();
         self.tick(ctx);
+        let dropped = ctx.input(|input| input.raw.dropped_files.clone());
+        if !dropped.is_empty() {
+            let dropped_paths: Vec<PathBuf> = dropped
+                .iter()
+                .map(|file| file.path().to_path_buf())
+                .collect();
+            self.classify_and_open_paths(dropped_paths, ctx);
+        }
         if ctx.input(|input| input.viewport().close_requested()) {
             self.quit = true;
             self.delivery.cancel();
@@ -2110,11 +2371,12 @@ impl eframe::App for Studio {
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
                 self.toolbar(ui);
+                self.render_error_banner(ui);
                 if let Err(error) = self
                     .delivery
                     .show(ui, &mut self.workspace, &mut self.preview)
                 {
-                    self.message = Some(error);
+                    self.push_error("Delivery error", error, None);
                 }
                 ui.add_space(12.);
                 if self.welcome {
@@ -2124,6 +2386,7 @@ impl eframe::App for Studio {
                 }
             });
         self.modals(&ctx);
+        self.render_drop_overlay(&ctx);
         if let Some(diagnostics) = &mut self.diagnostics {
             diagnostics.observe(
                 &self.workspace,
@@ -2182,15 +2445,6 @@ fn file_name(name: &str) -> String {
             safe.trim()
         }
     )
-}
-
-fn icon(ui: &mut Ui, glyph: &str, tip: &str) -> egui::Response {
-    ui.add(egui::Button::new(
-        RichText::new(glyph)
-            .family(FontFamily::Name("phosphor".into()))
-            .size(16.),
-    ))
-    .on_hover_text(tip)
 }
 
 #[cfg(test)]
@@ -2364,5 +2618,83 @@ mod tests {
         .drop_without_applying_deltas();
         assert_eq!(studio.workspace.tabs[0].editor.project().name, "Revised");
         assert_eq!(studio.workspace.tabs[0].editor.project().revision, 3);
+    }
+
+    #[test]
+    fn accesskit_tree_contains_zero_pua_glyphs_and_dropped_invalid_files_show_error_banner() {
+        let directory = tempfile::tempdir().unwrap();
+        let bad_txt = directory.path().join("notes.txt");
+        std::fs::write(&bad_txt, "not a video").unwrap();
+        let missing = directory.path().join("missing.mp4");
+
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut studio = Studio::new(
+            ctx.clone(),
+            directory.path().into(),
+            directory.path().into(),
+            directory.path().join("state"),
+            Vec::new(),
+            rfd::AsyncFileDialog::new(),
+        );
+        let _ = studio
+            .workspace
+            .create(Project::new("A11y Check").unwrap())
+            .unwrap();
+        studio.classify_and_open_paths(vec![bad_txt.clone(), missing.clone()], &ctx);
+        assert_eq!(studio.errors.len(), 2);
+
+        let full = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    vec2(1440., 900.),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                studio.toolbar(ui);
+                studio.render_error_banner(ui);
+                studio.welcome(ui);
+            },
+        );
+        let update = full
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .expect("AccessKit update must be emitted when enabled");
+        let mut labels = Vec::new();
+        for (_, node) in &update.nodes {
+            if let Some(label) = node.label() {
+                assert!(
+                    !label
+                        .chars()
+                        .any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c)),
+                    "AccessKit node leaked Private Use Area glyph: {label:?}"
+                );
+                labels.push(label.to_owned());
+            }
+        }
+        assert!(
+            labels
+                .iter()
+                .any(|l| l.contains("Close project A11y Check")),
+            "expected contextual tab close label in AccessKit tree, got {labels:?}"
+        );
+        assert!(
+            labels.iter().any(|l| l.contains("Refresh catalog")),
+            "expected Refresh catalog label in AccessKit tree"
+        );
+        assert!(
+            labels.iter().any(|l| l.contains("Dismiss error")),
+            "expected Dismiss error label in AccessKit tree"
+        );
+        full.drop_without_applying_deltas();
+
+        // Modal guard suppresses shortcuts cleanly
+        studio.message = Some("Blocking notice".into());
+        assert!(studio.modal_active());
+        studio.message = None;
+        assert!(!studio.modal_active());
     }
 }
