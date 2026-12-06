@@ -1,6 +1,7 @@
 //! Local-file decode and lossless prototype encoding through a narrow FFmpeg adapter.
 
 pub mod atomic_fs;
+pub mod clip_extract;
 pub mod clip_index;
 pub mod clip_worker;
 mod codec_process;

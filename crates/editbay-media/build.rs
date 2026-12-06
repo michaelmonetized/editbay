@@ -7,6 +7,7 @@ fn main() {
             "native/reader.c",
             "native/color.c",
             "native/clip_index.c",
+            "native/clip_extract.c",
         ])
         .flag_if_supported("-std=c11")
         .warnings_into_errors(true);
@@ -40,4 +41,5 @@ fn main() {
     println!("cargo:rerun-if-changed=native/color.c");
     println!("cargo:rerun-if-changed=native/color_metadata.h");
     println!("cargo:rerun-if-changed=native/clip_index.c");
+    println!("cargo:rerun-if-changed=native/clip_extract.c");
 }

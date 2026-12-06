@@ -1060,6 +1060,7 @@ pub(crate) const EB_SCRUB_PREEMPTED: i32 = -20001;
 pub(crate) const EB_ERR_STREAM_COPY_UNSUPPORTED: i32 = -20002;
 pub(crate) const EB_ERR_PACKET_CAP: i32 = -20003;
 pub(crate) const EB_ERR_KEYFRAME_CAP: i32 = -20004;
+pub(crate) const EB_ERR_DISK_FULL: i32 = -20005;
 
 pub(crate) fn map_clip_error(code: i32, cancel: &Cancellation) -> Error {
     if cancel.is_cancelled() {
@@ -1074,6 +1075,7 @@ pub(crate) fn map_clip_error(code: i32, cancel: &Cancellation) -> Error {
         EB_ERR_KEYFRAME_CAP => {
             Error::Invalid("recording exceeds the keyframe indexing budget".into())
         }
+        EB_ERR_DISK_FULL => Error::DiskFull("no space left on device while writing clip".into()),
         c if c == -libc::ENOSPC || c == -libc::EDQUOT => Error::DiskFull(error(code).to_string()),
         _ => error(code),
     }
@@ -1398,6 +1400,264 @@ impl NativeScrubber {
             Err(map_clip_error(code, &self.cancel))
         } else {
             Ok(out_pts)
+        }
+    }
+}
+
+#[repr(C)]
+struct EBClipExtractor {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+#[derive(Default)]
+pub(crate) struct RawClipExtractResult {
+    pub actual_start_tick: i64,
+    pub actual_end_tick: i64,
+    pub out_duration_ticks: i64,
+    pub video_frames: u64,
+    pub audio_packets: u64,
+    pub src_width: u32,
+    pub src_height: u32,
+    pub out_width: u32,
+    pub out_height: u32,
+    pub out_tb_num: i32,
+    pub out_tb_den: i32,
+    pub out_fps_num: i32,
+    pub out_fps_den: i32,
+    pub has_audio: i32,
+    pub padded_odd_dim: i32,
+    pub actual_mode: i32,
+}
+
+unsafe extern "C" {
+    fn eb_clip_extractor_open(
+        input_fd: c_int,
+        label: *const c_char,
+        video_stream: c_int,
+        audio_stream: c_int,
+        cancel: *mut c_void,
+        error_out: *mut c_int,
+    ) -> *mut EBClipExtractor;
+    fn eb_clip_extractor_close(ex: *mut EBClipExtractor);
+    fn eb_clip_extractor_is_broken(ex: *const EBClipExtractor) -> c_int;
+    fn eb_clip_extractor_seed_keyframes(
+        ex: *mut EBClipExtractor,
+        pts: *const i64,
+        dts: *const i64,
+        pos: *const i64,
+        count: u32,
+    ) -> c_int;
+    fn eb_clip_extractor_can_copy(
+        ex: *const EBClipExtractor,
+        reason_buf: *mut c_char,
+        reason_cap: usize,
+    ) -> c_int;
+    fn eb_clip_extract_copy(
+        ex: *mut EBClipExtractor,
+        output_fd: c_int,
+        target_kf_pts: i64,
+        end_tick: i64,
+        nominal_frame_ticks: i64,
+        fps_num: i32,
+        fps_den: i32,
+        cancel: *mut c_void,
+        progress_packets: *mut std::sync::atomic::AtomicU64,
+        out: *mut RawClipExtractResult,
+    ) -> c_int;
+    fn eb_clip_extract_accurate(
+        ex: *mut EBClipExtractor,
+        output_fd: c_int,
+        start_tick: i64,
+        end_tick: i64,
+        target_kf_pts: i64,
+        first_pts: i64,
+        nominal_frame_ticks: i64,
+        fps_num: i32,
+        fps_den: i32,
+        cancel: *mut c_void,
+        progress_packets: *mut std::sync::atomic::AtomicU64,
+        out: *mut RawClipExtractResult,
+    ) -> c_int;
+}
+
+pub(crate) struct NativeClipExtractor {
+    pointer: NonNull<EBClipExtractor>,
+    cancel: Cancellation,
+}
+
+// SAFETY: NativeClipExtractor owns its FFmpeg AVFormatContext and is only accessed via `&mut self`.
+unsafe impl Send for NativeClipExtractor {}
+
+impl Drop for NativeClipExtractor {
+    fn drop(&mut self) {
+        unsafe { eb_clip_extractor_close(self.pointer.as_ptr()) };
+    }
+}
+
+pub(crate) struct ExtractCopyParams<'a> {
+    pub target_kf_pts: i64,
+    pub end_tick: i64,
+    pub nominal_frame_ticks: i64,
+    pub fps_num: i32,
+    pub fps_den: i32,
+    pub progress: Option<&'a std::sync::atomic::AtomicU64>,
+}
+
+pub(crate) struct ExtractAccurateParams<'a> {
+    pub start_tick: i64,
+    pub end_tick: i64,
+    pub target_kf_pts: i64,
+    pub first_pts: i64,
+    pub nominal_frame_ticks: i64,
+    pub fps_num: i32,
+    pub fps_den: i32,
+    pub progress: Option<&'a std::sync::atomic::AtomicU64>,
+}
+
+impl NativeClipExtractor {
+    pub(crate) fn open(
+        input_file: &File,
+        label: &Path,
+        video_stream: u32,
+        audio_stream: Option<u32>,
+        cancel: Cancellation,
+    ) -> Result<Self> {
+        let label = path_string(label)?;
+        let vs =
+            c_int::try_from(video_stream).map_err(|_| Error::Invalid("stream overflow".into()))?;
+        let as_idx = match audio_stream {
+            Some(a) => c_int::try_from(a).map_err(|_| Error::Invalid("stream overflow".into()))?,
+            None => -1,
+        };
+        let mut err = 0;
+        let ptr = unsafe {
+            eb_clip_extractor_open(
+                input_file.as_raw_fd(),
+                label.as_ptr(),
+                vs,
+                as_idx,
+                cancel.0.pointer(),
+                &mut err,
+            )
+        };
+        let Some(pointer) = NonNull::new(ptr) else {
+            return Err(map_clip_error(err, &cancel));
+        };
+        Ok(Self { pointer, cancel })
+    }
+
+    pub(crate) fn is_broken(&self) -> bool {
+        unsafe { eb_clip_extractor_is_broken(self.pointer.as_ptr()) != 0 }
+    }
+
+    pub(crate) fn seed_keyframes(&mut self, pts: &[i64], dts: &[i64], pos: &[i64]) -> Result<()> {
+        if pts.len() != dts.len() || pts.len() != pos.len() {
+            return Err(Error::Invalid("keyframe arrays length mismatch".into()));
+        }
+        let count = u32::try_from(pts.len())
+            .map_err(|_| Error::Invalid("keyframe count overflow".into()))?;
+        let code = unsafe {
+            eb_clip_extractor_seed_keyframes(
+                self.pointer.as_ptr(),
+                pts.as_ptr(),
+                dts.as_ptr(),
+                pos.as_ptr(),
+                count,
+            )
+        };
+        if code < 0 {
+            Err(map_clip_error(code, &self.cancel))
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn can_copy(&self) -> std::result::Result<(), String> {
+        let mut buf = [0u8; 256];
+        let ok = unsafe {
+            eb_clip_extractor_can_copy(
+                self.pointer.as_ptr(),
+                buf.as_mut_ptr().cast::<c_char>(),
+                buf.len(),
+            )
+        };
+        if ok != 0 {
+            Ok(())
+        } else {
+            let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+            let msg = String::from_utf8_lossy(&buf[..end]).into_owned();
+            Err(if msg.is_empty() {
+                "stream copy unsupported for this recording".into()
+            } else {
+                msg
+            })
+        }
+    }
+
+    pub(crate) fn extract_copy(
+        &mut self,
+        output_file: &File,
+        params: &ExtractCopyParams<'_>,
+    ) -> Result<RawClipExtractResult> {
+        let mut out = RawClipExtractResult::default();
+        let progress_ptr = params
+            .progress
+            .map(|p| std::ptr::from_ref(p).cast_mut())
+            .unwrap_or(std::ptr::null_mut());
+        let code = unsafe {
+            eb_clip_extract_copy(
+                self.pointer.as_ptr(),
+                output_file.as_raw_fd(),
+                params.target_kf_pts,
+                params.end_tick,
+                params.nominal_frame_ticks,
+                params.fps_num,
+                params.fps_den,
+                self.cancel.0.pointer(),
+                progress_ptr,
+                &mut out,
+            )
+        };
+        if code < 0 {
+            Err(map_clip_error(code, &self.cancel))
+        } else {
+            self.cancel.check()?;
+            Ok(out)
+        }
+    }
+
+    pub(crate) fn extract_accurate(
+        &mut self,
+        output_file: &File,
+        params: &ExtractAccurateParams<'_>,
+    ) -> Result<RawClipExtractResult> {
+        let mut out = RawClipExtractResult::default();
+        let progress_ptr = params
+            .progress
+            .map(|p| std::ptr::from_ref(p).cast_mut())
+            .unwrap_or(std::ptr::null_mut());
+        let code = unsafe {
+            eb_clip_extract_accurate(
+                self.pointer.as_ptr(),
+                output_file.as_raw_fd(),
+                params.start_tick,
+                params.end_tick,
+                params.target_kf_pts,
+                params.first_pts,
+                params.nominal_frame_ticks,
+                params.fps_num,
+                params.fps_den,
+                self.cancel.0.pointer(),
+                progress_ptr,
+                &mut out,
+            )
+        };
+        if code < 0 {
+            Err(map_clip_error(code, &self.cancel))
+        } else {
+            self.cancel.check()?;
+            Ok(out)
         }
     }
 }
