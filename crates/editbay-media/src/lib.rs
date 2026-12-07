@@ -24,7 +24,7 @@ mod tests;
 pub mod worker;
 
 pub use delivery::{DeliveryAvailability, DeliveryColor, DeliveryFormat, LosslessMovProfile};
-pub use ffi::{ColorTransform, LosslessMovWriter};
+pub use ffi::{ColorTransform, LosslessMovWriter, apply_export_worker_limits};
 pub use pixels::PixelEncoding;
 
 pub use pcm::{

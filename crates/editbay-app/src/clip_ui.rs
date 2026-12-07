@@ -24,7 +24,7 @@ use eframe::egui::{
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -67,27 +67,34 @@ pub struct ClipPane {
     preview_texture: Option<TextureHandle>,
     preview_size: (u32, u32),
     playing: bool,
-    last_play_tick: Option<Instant>,
+    play_anchor: Option<(Instant, i64)>,
+    last_play_dispatch_pts: Option<i64>,
     audition_end_pts: Option<i64>,
     pending_in: Option<i64>,
     pending_out: Option<i64>,
     selected_mark: Option<Uuid>,
     renaming: Option<(Uuid, String)>,
     rename_focus_needed: bool,
+    had_focus_prev_frame: bool,
     jump_input: String,
     jump_error: Option<String>,
     default_cut_mode: ClipCutMode,
     scrubber_id: egui::Id,
     drag_start_x: Option<f32>,
     drag_start_pts: i64,
+    drag_target_pts: Option<i64>,
+    last_drag_shift: bool,
+    worker_crashed: bool,
     export_modal: Option<ExportDialogDraft>,
     export_worker: Option<ClipExportWorker>,
     retiring_exports: Vec<ClipExportWorker>,
+    expected_output_dir: Option<PathBuf>,
     export_statuses: HashMap<Uuid, ClipExportItemState>,
     export_progress: Option<(usize, usize)>,
     export_cancelling: bool,
     export_receipt: Option<ClipBundleReceipt>,
     export_error: Option<String>,
+    external_children: Vec<Child>,
     pending_errors: Vec<(String, String, Option<PathBuf>)>,
     pub pending_open_video_dialog: bool,
     pub pending_pick_export_dir: bool,
@@ -113,27 +120,34 @@ impl Default for ClipPane {
             preview_texture: None,
             preview_size: (0, 0),
             playing: false,
-            last_play_tick: None,
+            play_anchor: None,
+            last_play_dispatch_pts: None,
             audition_end_pts: None,
             pending_in: None,
             pending_out: None,
             selected_mark: None,
             renaming: None,
             rename_focus_needed: false,
+            had_focus_prev_frame: false,
             jump_input: String::new(),
             jump_error: None,
             default_cut_mode: ClipCutMode::Auto,
             scrubber_id: egui::Id::new("clip-extract-scrubber"),
             drag_start_x: None,
             drag_start_pts: 0,
+            drag_target_pts: None,
+            last_drag_shift: false,
+            worker_crashed: false,
             export_modal: None,
             export_worker: None,
             retiring_exports: Vec::new(),
+            expected_output_dir: None,
             export_statuses: HashMap::new(),
             export_progress: None,
             export_cancelling: false,
             export_receipt: None,
             export_error: None,
+            external_children: Vec::new(),
             pending_errors: Vec::new(),
             pending_open_video_dialog: false,
             pending_pick_export_dir: false,
@@ -173,6 +187,36 @@ impl ClipPane {
         self.export_worker.is_some()
     }
 
+    pub fn is_renaming(&self) -> bool {
+        self.renaming.is_some()
+    }
+
+    pub fn scrubber_id(&self) -> egui::Id {
+        self.scrubber_id
+    }
+
+    pub fn can_open_export_modal(&self, workspace: &Workspace, tab_id: Uuid) -> bool {
+        let Some(source_path) = &self.source_path else {
+            return false;
+        };
+        if self.index.is_none() || self.export_worker.is_some() || !self.retiring_exports.is_empty()
+        {
+            return false;
+        }
+        workspace
+            .tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .is_some_and(|t| !ordered_marks_for_source(t.editor.project(), source_path).is_empty())
+    }
+
+    pub fn pause_playback(&mut self) {
+        self.playing = false;
+        self.play_anchor = None;
+        self.last_play_dispatch_pts = None;
+        self.audition_end_pts = None;
+    }
+
     pub fn source_path(&self) -> Option<&Path> {
         self.source_path.as_deref()
     }
@@ -205,7 +249,7 @@ impl ClipPane {
 
     /// Open the batch export modal (e.g., from `Ctrl+E` or the toolbar Export button).
     pub fn open_export_modal(&mut self, default_dir: &Path) {
-        if self.export_worker.is_some() {
+        if self.export_worker.is_some() || !self.retiring_exports.is_empty() {
             return;
         }
         let suggested = self
@@ -223,38 +267,71 @@ impl ClipPane {
         });
     }
 
-    /// Request cooperative cancellation for all active scrub/index and batch-export workers.
-    pub fn cancel_all(&mut self) {
-        self.playing = false;
-        self.audition_end_pts = None;
+    /// Cancel only the active indexing/preview worker without disturbing any running batch export.
+    pub fn cancel_indexing(&mut self) {
+        self.pause_playback();
         if let Some(mut w) = self.worker.take() {
             w.request_cancel();
+            w.retire();
+            self.retiring_workers.push(w);
+        }
+        self.indexing = false;
+    }
+
+    /// Request cooperative cancellation for all active scrub/index and batch-export workers.
+    pub fn cancel_all(&mut self) {
+        self.pause_playback();
+        if let Some(mut w) = self.worker.take() {
+            w.request_cancel();
+            w.retire();
             self.retiring_workers.push(w);
         }
         if let Some(mut ew) = self.export_worker.take() {
             ew.request_cancel();
+            ew.retire();
             self.retiring_exports.push(ew);
+            self.transition_unfinished_exports(ClipExportStatus::Cancelled);
         }
         self.indexing = false;
-        self.export_cancelling = true;
+        self.export_cancelling = false;
+        self.expected_output_dir = None;
+    }
+
+    fn transition_unfinished_exports(&mut self, terminal: ClipExportStatus) {
+        for st in self.export_statuses.values_mut() {
+            if matches!(
+                st.status,
+                ClipExportStatus::Pending | ClipExportStatus::Running
+            ) {
+                st.status = terminal;
+            }
+        }
     }
 
     /// Open a local video recording in an isolated `--clip-worker` without blocking the UI thread.
     pub fn open_video(&mut self, path: PathBuf, ctx: &egui::Context) {
-        self.playing = false;
-        self.audition_end_pts = None;
+        self.pause_playback();
         if let Some(mut old) = self.worker.take() {
             old.request_cancel();
+            old.retire();
             self.retiring_workers.push(old);
         }
         self.source_path = Some(path.clone());
         self.index = None;
         self.indexing = true;
         self.indexed_packets = 0;
+        self.preview_texture = None;
+        self.preview_size = (0, 0);
         self.pending_in = None;
         self.pending_out = None;
         self.selected_mark = None;
         self.renaming = None;
+        self.rename_focus_needed = false;
+        self.jump_error = None;
+        self.drag_start_x = None;
+        self.drag_target_pts = None;
+        self.last_drag_shift = false;
+        self.worker_crashed = false;
         self.decoded_pts = None;
         self.keyframe_aligned = false;
         self.last_drag_kf_pts = None;
@@ -293,6 +370,7 @@ impl ClipPane {
                         err.to_string(),
                         Some(path),
                     ));
+                    worker.retire();
                     self.retiring_workers.push(worker);
                 } else {
                     self.worker = Some(worker);
@@ -353,10 +431,13 @@ impl ClipPane {
     pub fn poll(&mut self, ctx: &egui::Context) {
         self.retiring_workers.retain_mut(|w| !w.poll_retired());
         self.retiring_exports.retain_mut(|w| !w.poll_retired());
+        self.external_children
+            .retain_mut(|child| matches!(child.try_wait(), Ok(None)));
 
         // Drain clip scrubber/indexer worker events
         let mut worker_failed: Option<String> = None;
         let mut initial_seek_pts: Option<i64> = None;
+        let mut worker_errored = false;
         if let Some(worker) = &mut self.worker {
             loop {
                 match worker.try_recv() {
@@ -373,6 +454,7 @@ impl ClipPane {
                         let first_pts = index.first_pts;
                         self.index = Some(*index);
                         self.indexing = false;
+                        self.worker_crashed = false;
                         self.preview_size = (preview_width, preview_height);
                         self.playhead_pts = first_pts;
                         initial_seek_pts = Some(first_pts);
@@ -396,7 +478,14 @@ impl ClipPane {
                         if serial >= self.displayed_serial {
                             self.displayed_serial = serial;
                             self.decoded_pts = Some(pts);
-                            self.playhead_pts = pts;
+                            // Preserve active pointer drag target, anchored playback, and newer
+                            // pending scrub commands so stale frames never snap the playhead back.
+                            if serial == self.scrub_serial
+                                && self.drag_target_pts.is_none()
+                                && !self.playing
+                            {
+                                self.playhead_pts = pts;
+                            }
                             self.keyframe_aligned = keyframe_aligned;
                             let expected = (width as usize)
                                 .saturating_mul(height as usize)
@@ -423,6 +512,7 @@ impl ClipPane {
                         message, cancelled, ..
                     })) => {
                         self.indexing = false;
+                        worker_errored = true;
                         if !cancelled {
                             self.pending_errors.push((
                                 "Clip worker error".into(),
@@ -451,10 +541,15 @@ impl ClipPane {
                 }
             }
         }
+        if worker_errored {
+            self.pause_playback();
+        }
         if let Some(err) = worker_failed {
             self.indexing = false;
-            self.playing = false;
-            if let Some(old) = self.worker.take() {
+            self.worker_crashed = true;
+            self.pause_playback();
+            if let Some(mut old) = self.worker.take() {
+                old.retire();
                 self.retiring_workers.push(old);
             }
             self.pending_errors.push((
@@ -467,65 +562,82 @@ impl ClipPane {
             self.dispatch_scrub(pts, true);
         }
 
-        // Software playback / audition stepping
+        // Software playback / audition stepping anchored to wall-clock start so <= 30 fps
+        // recordings advance smoothly without decoded-frame PTS overwriting the playhead.
         if self.playing
-            && let Some(idx) = &self.index
+            && let Some(idx) = self.index.clone()
         {
             let now = Instant::now();
-            let last = self.last_play_tick.get_or_insert(now);
-            let dt = now.duration_since(*last);
-            if dt >= Duration::from_millis(33) {
-                *last = now;
-                let step_ms = dt.as_millis() as u64;
-                let cur_ms = idx.pts_to_ms(self.playhead_pts).max(0) as u64;
-                let next_pts = idx.timestamp_to_pts(cur_ms.saturating_add(step_ms));
-                let stop_at = self.audition_end_pts.unwrap_or(idx.end_pts);
-                if next_pts >= stop_at {
-                    self.playing = false;
-                    self.audition_end_pts = None;
-                    self.last_play_tick = None;
-                    self.dispatch_scrub(stop_at, true);
-                } else {
+            let (anchor_instant, anchor_pts) =
+                *self.play_anchor.get_or_insert((now, self.playhead_pts));
+            let elapsed_ms = now.duration_since(anchor_instant).as_millis() as u64;
+            let anchor_ms = idx.pts_to_ms(anchor_pts).max(0) as u64;
+            let next_pts = idx.timestamp_to_pts(anchor_ms.saturating_add(elapsed_ms));
+            let stop_at = self.audition_end_pts.unwrap_or(idx.end_pts);
+            if next_pts >= stop_at {
+                self.pause_playback();
+                self.dispatch_scrub(stop_at, true);
+            } else {
+                let frame_step = idx.nominal_frame_ticks().max(1);
+                let should_dispatch = match self.last_play_dispatch_pts {
+                    None => elapsed_ms >= 16,
+                    Some(prev) => next_pts.saturating_sub(prev) >= frame_step,
+                };
+                self.playhead_pts = next_pts;
+                if should_dispatch {
+                    self.last_play_dispatch_pts = Some(next_pts);
                     self.dispatch_scrub(next_pts, true);
                 }
             }
             ctx.request_repaint_after(Duration::from_millis(16));
         } else {
-            self.last_play_tick = None;
+            self.play_anchor = None;
+            self.last_play_dispatch_pts = None;
         }
 
         // Drain isolated batch export worker events
         let mut export_done = false;
         let mut export_disconnect: Option<String> = None;
+        let mut export_terminal_status: Option<ClipExportStatus> = None;
         if let Some(ew) = &mut self.export_worker {
+            if self.export_cancelling {
+                ew.poll_cancel_escalation();
+            }
             loop {
                 match ew.try_recv() {
                     Ok(Ok(ExportWorkerEvent::Progress { progress })) => {
                         self.export_progress = Some((progress.completed, progress.total));
-                        self.export_statuses.insert(
-                            progress.mark_id,
-                            ClipExportItemState {
-                                status: progress.status,
-                                actual_mode: progress.actual_mode,
-                                fallback_reason: progress.fallback_reason,
-                                snap_delta_ticks: None,
-                                message: progress.message,
-                            },
-                        );
+                        if let Some(st) = self.export_statuses.get_mut(&progress.mark_id) {
+                            st.status = progress.status;
+                            st.actual_mode = progress.actual_mode;
+                            st.fallback_reason = progress.fallback_reason;
+                            st.message = progress.message;
+                        }
                     }
                     Ok(Ok(ExportWorkerEvent::Completed { receipt })) => {
+                        if let Err(validation_err) =
+                            validate_export_receipt(&receipt, self.expected_output_dir.as_deref())
+                        {
+                            self.export_cancelling = false;
+                            self.export_error = Some(validation_err.clone());
+                            self.pending_errors.push((
+                                "Rejected export receipt".into(),
+                                validation_err,
+                                None,
+                            ));
+                            export_terminal_status = Some(ClipExportStatus::Failed);
+                            export_done = true;
+                            break;
+                        }
                         if let Some(batch) = &receipt.batch {
                             for item in &batch.items {
-                                self.export_statuses.insert(
-                                    item.mark_id,
-                                    ClipExportItemState {
-                                        status: ClipExportStatus::Done,
-                                        actual_mode: Some(item.actual_mode),
-                                        fallback_reason: item.fallback_reason.clone(),
-                                        snap_delta_ticks: Some(item.keyframe_snap_delta_ticks),
-                                        message: item.expected_adjustment.clone(),
-                                    },
-                                );
+                                if let Some(st) = self.export_statuses.get_mut(&item.mark_id) {
+                                    st.status = ClipExportStatus::Done;
+                                    st.actual_mode = Some(item.actual_mode);
+                                    st.fallback_reason = item.fallback_reason.clone();
+                                    st.snap_delta_ticks = Some(item.keyframe_snap_delta_ticks);
+                                    st.message = item.expected_adjustment.clone();
+                                }
                             }
                             self.export_progress = Some((batch.items.len(), batch.items.len()));
                         }
@@ -537,6 +649,7 @@ impl ClipPane {
                     Ok(Ok(ExportWorkerEvent::Cancelled)) => {
                         self.export_cancelling = false;
                         self.export_error = Some("Batch clip export cancelled".into());
+                        export_terminal_status = Some(ClipExportStatus::Cancelled);
                         export_done = true;
                         break;
                     }
@@ -545,6 +658,7 @@ impl ClipPane {
                         self.export_error = Some(message.clone());
                         self.pending_errors
                             .push(("Batch export failed".into(), message, None));
+                        export_terminal_status = Some(ClipExportStatus::Failed);
                         export_done = true;
                         break;
                     }
@@ -568,19 +682,31 @@ impl ClipPane {
                 }
             }
         }
+        if let Some(term) = export_terminal_status {
+            self.transition_unfinished_exports(term);
+        }
         if export_done {
-            if let Some(ew) = self.export_worker.take() {
+            self.expected_output_dir = None;
+            if let Some(mut ew) = self.export_worker.take() {
+                ew.retire();
                 self.retiring_exports.push(ew);
             }
         } else if let Some(msg) = export_disconnect {
             let was_cancelling = self.export_cancelling;
             self.export_cancelling = false;
+            self.expected_output_dir = None;
+            self.transition_unfinished_exports(if was_cancelling {
+                ClipExportStatus::Cancelled
+            } else {
+                ClipExportStatus::Failed
+            });
             self.export_error = Some(msg.clone());
             if !was_cancelling {
                 self.pending_errors
                     .push(("Batch export failed".into(), msg, None));
             }
-            if let Some(ew) = self.export_worker.take() {
+            if let Some(mut ew) = self.export_worker.take() {
+                ew.retire();
                 self.retiring_exports.push(ew);
             }
         }
@@ -597,6 +723,9 @@ impl ClipPane {
         draft: &ExportDialogDraft,
         ctx: &egui::Context,
     ) -> Result<(), String> {
+        if self.export_worker.is_some() || !self.retiring_exports.is_empty() {
+            return Err("Wait for the previous batch export to finish shutting down".into());
+        }
         let source_path = self
             .source_path
             .clone()
@@ -647,7 +776,14 @@ impl ClipPane {
         self.export_receipt = None;
         self.export_error = None;
         self.export_cancelling = false;
+        self.expected_output_dir = Some(output_dir.clone());
 
+        let write_kdenlive = draft.write_kdenlive && !draft.markers_only;
+        let mode_override = if draft.markers_only {
+            None
+        } else {
+            draft.mode_override
+        };
         let worker = ClipExportWorker::spawn(
             &exe,
             ExportWorkerCommand::Start {
@@ -657,16 +793,44 @@ impl ClipPane {
                 marks,
                 output_dir,
                 project_name: project.name.clone(),
-                mode_override: draft.mode_override,
+                mode_override,
                 jobs: draft.jobs,
-                write_kdenlive: draft.write_kdenlive,
+                write_kdenlive,
                 markers_only: draft.markers_only,
             },
             Some(wake),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            self.expected_output_dir = None;
+            e.to_string()
+        })?;
         self.export_worker = Some(worker);
         Ok(())
+    }
+
+    fn reconcile_selection(&mut self, workspace: &Workspace, tab_id: Uuid) {
+        let Some(source_path) = &self.source_path else {
+            self.selected_mark = None;
+            self.renaming = None;
+            return;
+        };
+        let Some(tab) = workspace.tabs.iter().find(|t| t.id == tab_id) else {
+            self.selected_mark = None;
+            self.renaming = None;
+            return;
+        };
+        let marks = ordered_marks_for_source(tab.editor.project(), source_path);
+        if let Some(sel) = self.selected_mark
+            && !marks.iter().any(|m| m.id == sel)
+        {
+            self.selected_mark = None;
+        }
+        if let Some((ren_id, _)) = &self.renaming
+            && !marks.iter().any(|m| m.id == *ren_id)
+        {
+            self.renaming = None;
+            self.rename_focus_needed = false;
+        }
     }
 
     /// Process clip-extraction keyboard shortcuts (only when mode == ClipExtract and no modal/popup/TextEdit holds focus).
@@ -677,7 +841,15 @@ impl ClipPane {
         tab_id: Uuid,
         modal_active: bool,
     ) {
+        self.reconcile_selection(workspace, tab_id);
         if modal_active || ctx.text_edit_focused() || egui::Popup::is_any_open(ctx) {
+            return;
+        }
+        if self.renaming.is_some() {
+            if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+                self.renaming = None;
+                self.rename_focus_needed = false;
+            }
             return;
         }
         let Some(source_path) = self.source_path.clone() else {
@@ -692,12 +864,14 @@ impl ClipPane {
 
         let consume = |key: Key, mods: Modifiers| ctx.input_mut(|i| i.consume_key(mods, key));
 
-        // Escape: release widget focus, cancel rename, or clear pending [In, Out]
+        // Escape: release widget focus without wiping pending [In, Out] on the same frame
+        // that egui already surrendered focus on Escape.
         if consume(Key::Escape, Modifiers::NONE) {
-            if self.renaming.is_some() {
-                self.renaming = None;
-            } else if focused_id.is_some() {
-                ctx.memory_mut(|m| m.surrender_focus(focused_id.unwrap()));
+            if let Some(fid) = focused_id {
+                ctx.memory_mut(|m| m.surrender_focus(fid));
+                self.had_focus_prev_frame = false;
+            } else if self.had_focus_prev_frame {
+                self.had_focus_prev_frame = false;
             } else {
                 self.pending_in = None;
                 self.pending_out = None;
@@ -709,8 +883,14 @@ impl ClipPane {
         if (space_enter_allowed && consume(Key::Space, Modifiers::NONE))
             || consume(Key::K, Modifiers::NONE)
         {
-            self.playing = !self.playing;
-            self.audition_end_pts = None;
+            if self.playing {
+                self.pause_playback();
+            } else {
+                self.playing = true;
+                self.play_anchor = Some((Instant::now(), self.playhead_pts));
+                self.last_play_dispatch_pts = None;
+                self.audition_end_pts = None;
+            }
             return;
         }
 
@@ -721,6 +901,7 @@ impl ClipPane {
                 .map(|(_, pts)| pts)
                 .unwrap_or(self.playhead_pts);
             self.pending_in = Some(snapped);
+            self.pause_playback();
             self.dispatch_scrub(snapped, true);
             return;
         }
@@ -756,6 +937,7 @@ impl ClipPane {
         // G: snap playhead to preceding keyframe
         if consume(Key::G, Modifiers::NONE) {
             if let Some((_, kf)) = index.nearest_keyframe_at_or_before(self.playhead_pts) {
+                self.pause_playback();
                 self.dispatch_scrub(kf, true);
             }
             return;
@@ -769,27 +951,19 @@ impl ClipPane {
             return;
         }
 
-        // Frame & keyframe navigation
+        // Frame & keyframe navigation (check modified chords BEFORE unmodified keys!)
         if consume(Key::ArrowLeft, Modifiers::SHIFT) {
-            self.playing = false;
+            self.pause_playback();
             if let Some(prev_kf) = index.prev_keyframe(self.playhead_pts) {
                 self.dispatch_scrub(prev_kf, true);
             }
             return;
         }
         if consume(Key::ArrowRight, Modifiers::SHIFT) {
-            self.playing = false;
+            self.pause_playback();
             if let Some(next_kf) = index.next_keyframe(self.playhead_pts) {
                 self.dispatch_scrub(next_kf, true);
             }
-            return;
-        }
-        if consume(Key::ArrowLeft, Modifiers::CTRL) || consume(Key::J, Modifiers::NONE) {
-            self.jump_relative_ms(&index, -10_000);
-            return;
-        }
-        if consume(Key::ArrowRight, Modifiers::CTRL) || consume(Key::L, Modifiers::NONE) {
-            self.jump_relative_ms(&index, 10_000);
             return;
         }
         if consume(Key::ArrowLeft, Modifiers::ALT) || consume(Key::J, Modifiers::SHIFT) {
@@ -800,23 +974,31 @@ impl ClipPane {
             self.jump_relative_ms(&index, 60_000);
             return;
         }
+        if consume(Key::ArrowLeft, Modifiers::CTRL) || consume(Key::J, Modifiers::NONE) {
+            self.jump_relative_ms(&index, -10_000);
+            return;
+        }
+        if consume(Key::ArrowRight, Modifiers::CTRL) || consume(Key::L, Modifiers::NONE) {
+            self.jump_relative_ms(&index, 10_000);
+            return;
+        }
         if consume(Key::ArrowLeft, Modifiers::NONE) {
-            self.playing = false;
+            self.pause_playback();
             self.dispatch_step(false);
             return;
         }
         if consume(Key::ArrowRight, Modifiers::NONE) {
-            self.playing = false;
+            self.pause_playback();
             self.dispatch_step(true);
             return;
         }
         if consume(Key::Home, Modifiers::NONE) {
-            self.playing = false;
+            self.pause_playback();
             self.dispatch_scrub(index.first_pts, true);
             return;
         }
         if consume(Key::End, Modifiers::NONE) {
-            self.playing = false;
+            self.pause_playback();
             self.dispatch_scrub(index.last_pts, true);
             return;
         }
@@ -879,6 +1061,8 @@ impl ClipPane {
             {
                 self.audition_end_pts = Some(m.end_tick);
                 self.playing = true;
+                self.play_anchor = Some((Instant::now(), m.start_tick));
+                self.last_play_dispatch_pts = Some(m.start_tick);
                 self.dispatch_scrub(m.start_tick, true);
             }
             return;
@@ -901,7 +1085,7 @@ impl ClipPane {
     }
 
     fn jump_relative_ms(&mut self, index: &SeekIndex, delta_ms: i64) {
-        self.playing = false;
+        self.pause_playback();
         let cur_ms = index.pts_to_ms(self.playhead_pts);
         let next_ms = cur_ms.saturating_add(delta_ms).max(0) as u64;
         let target = index.timestamp_to_pts(next_ms);
@@ -1075,6 +1259,8 @@ impl ClipPane {
         preview: &mut PreviewPane,
         default_dir: &Path,
     ) {
+        self.reconcile_selection(workspace, tab_id);
+
         // 1. Pinned batch export progress / cancel / post-export strip
         self.render_export_strip(ui, palette, preview);
 
@@ -1110,7 +1296,30 @@ impl ClipPane {
                             );
                             preview.observe_control("clip-cancel-index", &cancel, ui);
                             if cancel.clicked() {
-                                self.cancel_all();
+                                self.cancel_indexing();
+                            }
+                        });
+                    });
+                });
+            ui.add_space(8.0);
+        } else if self.worker_crashed
+            && self.worker.is_none()
+            && let Some(src) = self.source_path.clone()
+        {
+            egui::Frame::new()
+                .fill(palette.panel)
+                .stroke(Stroke::new(1.5, palette.warning))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.colored_label(
+                            palette.warning,
+                            "Preview worker stopped. Your clip marks are preserved.",
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Restart preview").clicked() {
+                                self.open_video(src, ui.ctx());
                             }
                         });
                     });
@@ -1228,6 +1437,8 @@ impl ClipPane {
 
         // 5. Icon-first transport, marking, cut-mode, timecode jump, and export bar
         self.render_controls(ui, palette, workspace, tab_id, preview, default_dir);
+
+        self.had_focus_prev_frame = ui.ctx().memory(|m| m.focused().is_some());
     }
 
     fn render_export_strip(&mut self, ui: &mut Ui, palette: &Palette, preview: &mut PreviewPane) {
@@ -1264,12 +1475,14 @@ impl ClipPane {
                         } else {
                             format!("Exporting clips: {done}/{total} ({pct}%)")
                         };
-                        ui.add(
-                            egui::ProgressBar::new(frac)
-                                .desired_width(280.0)
-                                .fill(palette.progress_fill)
-                                .text(label),
-                        );
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_width(220.0)
+                                    .fill(palette.progress_fill),
+                            );
+                            ui.label(label);
+                        });
                         let cancel = icons::icon_button(
                             ui,
                             palette,
@@ -1381,14 +1594,61 @@ impl ClipPane {
     }
 
     fn launch_external(&mut self, program: &str, path: &Path) {
+        let meta = match std::fs::symlink_metadata(path) {
+            Ok(m) => m,
+            Err(err) => {
+                self.pending_errors.push((
+                    format!("Could not locate output for {program}"),
+                    format!("{}: {err}", path.display()),
+                    Some(path.to_path_buf()),
+                ));
+                return;
+            }
+        };
+        if meta.file_type().is_symlink() {
+            self.pending_errors.push((
+                format!("Refused to launch {program}"),
+                format!("Refusing to open symlinked path: {}", path.display()),
+                Some(path.to_path_buf()),
+            ));
+            return;
+        }
+        let expected_ok = match program {
+            "xdg-open" => meta.is_dir(),
+            "kdenlive" => {
+                meta.is_file()
+                    && path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("kdenlive"))
+            }
+            _ => false,
+        };
+        if !expected_ok {
+            self.pending_errors.push((
+                format!("Refused to launch {program}"),
+                format!("Unexpected target path type: {}", path.display()),
+                Some(path.to_path_buf()),
+            ));
+            return;
+        }
         match std::fs::canonicalize(path) {
             Ok(canon) if canon.is_absolute() => {
-                if let Err(err) = Command::new(program).arg(&canon).spawn() {
-                    self.pending_errors.push((
-                        format!("Could not launch {program}"),
-                        format!("{}: {err}", canon.display()),
-                        Some(canon),
-                    ));
+                match Command::new(program)
+                    .arg(&canon)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    Ok(child) => self.external_children.push(child),
+                    Err(err) => {
+                        self.pending_errors.push((
+                            format!("Could not launch {program}"),
+                            format!("{}: {err}", canon.display()),
+                            Some(canon),
+                        ));
+                    }
                 }
             }
             Ok(non_abs) => {
@@ -1421,9 +1681,11 @@ impl ClipPane {
         let duration_ms = index.duration_ms().max(1);
         let span_ticks = (index.end_pts - index.first_pts).max(1);
         let desired = vec2(ui.available_width(), 44.0);
-        let (rect, response) = ui.allocate_exact_size(desired, Sense::click_and_drag());
+        let (_, rect) = ui.allocate_space(desired);
+        let response = ui.interact(rect, self.scrubber_id, Sense::click_and_drag());
 
-        // Lock horizontal arrow keys to the scrubber while focused.
+        // Lock arrow keys to the scrubber while focused so scrubbing and clip selection
+        // never lose focus to neighboring buttons.
         if response.has_focus() {
             ui.memory_mut(|m| {
                 m.set_focus_lock_filter(
@@ -1431,7 +1693,7 @@ impl ClipPane {
                     EventFilter {
                         tab: false,
                         horizontal_arrows: true,
-                        vertical_arrows: false,
+                        vertical_arrows: true,
                         escape: false,
                     },
                 );
@@ -1443,6 +1705,7 @@ impl ClipPane {
         let ak_events = ui.input(|i| i.events.clone());
         for ev in &ak_events {
             if let egui::Event::AccessKitActionRequest(req) = ev
+                && req.target_tree == egui::accesskit::TreeId::ROOT
                 && response.id.accesskit_id() == req.target_node
             {
                 match req.action {
@@ -1455,8 +1718,11 @@ impl ClipPane {
                         ak_seek = Some(index.timestamp_to_pts(cur.saturating_sub(1_000)));
                     }
                     egui::accesskit::Action::SetValue => {
-                        if let Some(egui::accesskit::ActionData::NumericValue(ms)) = &req.data {
-                            ak_seek = Some(index.timestamp_to_pts(ms.max(0.0) as u64));
+                        if let Some(egui::accesskit::ActionData::NumericValue(ms)) = &req.data
+                            && ms.is_finite()
+                        {
+                            let clamped = ms.clamp(0.0, duration_ms as f64).round() as u64;
+                            ak_seek = Some(index.timestamp_to_pts(clamped));
                         }
                     }
                     _ => {}
@@ -1464,7 +1730,7 @@ impl ClipPane {
             }
         }
         if let Some(target) = ak_seek {
-            self.playing = false;
+            self.pause_playback();
             self.dispatch_scrub(target, true);
         }
 
@@ -1472,33 +1738,44 @@ impl ClipPane {
         if response.drag_started()
             && let Some(pos) = response.interact_pointer_pos()
         {
-            self.playing = false;
+            self.pause_playback();
             self.drag_start_x = Some(pos.x);
             self.drag_start_pts = self.playhead_pts;
+            self.drag_target_pts = Some(self.playhead_pts);
+            self.last_drag_shift = ui.input(|i| i.modifiers.shift);
         }
         if response.dragged()
             && let Some(pos) = response.interact_pointer_pos()
         {
             let shift = ui.input(|i| i.modifiers.shift);
+            if shift != self.last_drag_shift {
+                self.drag_start_x = Some(pos.x);
+                self.drag_start_pts = self.drag_target_pts.unwrap_or(self.playhead_pts);
+                self.last_drag_shift = shift;
+            }
             let target = if shift && let Some(start_x) = self.drag_start_x {
                 let dx_frac = ((pos.x - start_x) / rect.width().max(1.0)) * 0.1;
                 let delta = (dx_frac as f64 * span_ticks as f64).round() as i64;
-                self.drag_start_pts.saturating_add(delta)
+                self.drag_start_pts
+                    .saturating_add(delta)
+                    .clamp(index.first_pts, index.end_pts)
             } else {
                 let frac = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
                 index
                     .first_pts
                     .saturating_add((frac as f64 * span_ticks as f64).round() as i64)
             };
+            self.drag_target_pts = Some(target);
             self.dispatch_scrub(target, false);
         } else if response.drag_stopped() {
+            let target = self.drag_target_pts.take().unwrap_or(self.playhead_pts);
             self.drag_start_x = None;
-            let target = self.playhead_pts;
+            self.last_drag_shift = false;
             self.dispatch_scrub(target, true);
         } else if response.clicked()
             && let Some(pos) = response.interact_pointer_pos()
         {
-            self.playing = false;
+            self.pause_playback();
             response.request_focus();
             let frac = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
             let target = index
@@ -1561,7 +1838,7 @@ impl ClipPane {
                 }
             }
 
-            // Pending [In, Out] highlight
+            // Pending [In, Out] highlight (paint Out independently of In)
             if let Some(in_pts) = self.pending_in {
                 let x_in = x_of(in_pts);
                 p.line_segment(
@@ -1571,32 +1848,36 @@ impl ClipPane {
                     ],
                     Stroke::new(2.0, palette.warning),
                 );
-                if let Some(out_pts) = self.pending_out {
-                    let x_out = x_of(out_pts);
-                    p.line_segment(
-                        [
-                            pos2(x_out, rect.top() + 2.0),
-                            pos2(x_out, rect.bottom() - 2.0),
-                        ],
-                        Stroke::new(2.0, palette.warning),
-                    );
-                    if out_pts > in_pts {
-                        let r = Rect::from_min_max(
-                            pos2(x_in, rect.top() + 2.0),
-                            pos2(x_out, rect.bottom() - 10.0),
-                        );
-                        p.rect_filled(
-                            r,
-                            CornerRadius::same(2),
-                            Color32::from_rgba_unmultiplied(
-                                palette.warning.r(),
-                                palette.warning.g(),
-                                palette.warning.b(),
-                                55,
-                            ),
-                        );
-                    }
-                }
+            }
+            if let Some(out_pts) = self.pending_out {
+                let x_out = x_of(out_pts);
+                p.line_segment(
+                    [
+                        pos2(x_out, rect.top() + 2.0),
+                        pos2(x_out, rect.bottom() - 2.0),
+                    ],
+                    Stroke::new(2.0, palette.warning),
+                );
+            }
+            if let (Some(in_pts), Some(out_pts)) = (self.pending_in, self.pending_out)
+                && out_pts > in_pts
+            {
+                let x_in = x_of(in_pts);
+                let x_out = x_of(out_pts);
+                let r = Rect::from_min_max(
+                    pos2(x_in, rect.top() + 2.0),
+                    pos2(x_out, rect.bottom() - 10.0),
+                );
+                p.rect_filled(
+                    r,
+                    CornerRadius::same(2),
+                    Color32::from_rgba_unmultiplied(
+                        palette.warning.r(),
+                        palette.warning.g(),
+                        palette.warning.b(),
+                        55,
+                    ),
+                );
             }
 
             // Keyframe ticks along bottom strip (decimated to <= 300 ticks for fast paint on 2h videos)
@@ -1619,10 +1900,10 @@ impl ClipPane {
 
             if response.has_focus() {
                 p.rect_stroke(
-                    rect.expand(1.5),
-                    CornerRadius::same(7),
+                    rect,
+                    CornerRadius::same(6),
                     Stroke::new(2.0, palette.accent),
-                    StrokeKind::Outside,
+                    StrokeKind::Inside,
                 );
             }
         }
@@ -1640,6 +1921,14 @@ impl ClipPane {
             );
             info.typ = WidgetType::Slider;
             info
+        });
+        ui.ctx().accesskit_node_builder(response.id, |builder| {
+            builder.add_action(egui::accesskit::Action::Increment);
+            builder.add_action(egui::accesskit::Action::Decrement);
+            builder.add_action(egui::accesskit::Action::SetValue);
+            builder.set_min_numeric_value(0.0);
+            builder.set_max_numeric_value(duration_ms as f64);
+            builder.set_numeric_value_step(1000.0);
         });
     }
 
@@ -1665,6 +1954,18 @@ impl ClipPane {
             .pending_in
             .zip(self.pending_out)
             .is_some_and(|(a, b)| b > a);
+        let can_split = self.selected_mark.is_some_and(|sel| {
+            workspace
+                .tabs
+                .iter()
+                .find(|t| t.id == tab_id)
+                .and_then(|t| {
+                    ordered_marks_for_source(t.editor.project(), &source_path)
+                        .into_iter()
+                        .find(|m| m.id == sel)
+                })
+                .is_some_and(|m| m.start_tick < self.playhead_pts && self.playhead_pts < m.end_tick)
+        });
         let mark_count = workspace
             .tabs
             .iter()
@@ -1705,8 +2006,14 @@ impl ClipPane {
             );
             preview.observe_control("clip-play-toggle", &play_btn, ui);
             if play_btn.clicked() {
-                self.playing = !self.playing;
-                self.audition_end_pts = None;
+                if self.playing {
+                    self.pause_playback();
+                } else {
+                    self.playing = true;
+                    self.play_anchor = Some((Instant::now(), self.playhead_pts));
+                    self.last_play_dispatch_pts = None;
+                    self.audition_end_pts = None;
+                }
             }
 
             // Prev / Next Keyframe & Frame steps
@@ -1836,7 +2143,7 @@ impl ClipPane {
                 "Split selected clip at playhead",
                 "Split clip at playhead (S)",
                 Some("Select a clip spanning the playhead first"),
-                self.selected_mark.is_some(),
+                can_split,
             );
             if split_btn.clicked()
                 && let Some(sel) = self.selected_mark
@@ -1907,7 +2214,9 @@ impl ClipPane {
                     "Batch export clips",
                     "Batch export clips & Kdenlive project (Ctrl+E)",
                     Some("Add at least one clip mark before exporting"),
-                    mark_count > 0 && self.export_worker.is_none(),
+                    mark_count > 0
+                        && self.export_worker.is_none()
+                        && self.retiring_exports.is_empty(),
                 );
                 preview.observe_control("clip-batch-export", &export_btn, ui);
                 if export_btn.clicked() {
@@ -2193,10 +2502,16 @@ impl ClipPane {
                 }
             });
 
+        if delete_id.is_some() && commit_rename.as_ref().map(|(id, _)| *id) == delete_id {
+            commit_rename = None;
+            cancel_rename = true;
+        }
         if cancel_rename {
             self.renaming = None;
+            self.rename_focus_needed = false;
         } else if let Some((id, new_name)) = commit_rename {
             self.renaming = None;
+            self.rename_focus_needed = false;
             let trimmed = new_name.trim().to_string();
             if !trimmed.is_empty()
                 && let Some(mut mark) = marks.into_iter().find(|m| m.id == id)
@@ -2211,14 +2526,20 @@ impl ClipPane {
             self.update_mark_field(workspace, tab_id, mark, "Change clip cut mode");
         }
         if let Some(id) = delete_id {
+            if self.renaming.as_ref().is_some_and(|(rid, _)| *rid == id) {
+                self.renaming = None;
+                self.rename_focus_needed = false;
+            }
             self.remove_mark(workspace, tab_id, id);
         }
         if let Some((start, end)) = audition {
             self.audition_end_pts = Some(end);
             self.playing = true;
+            self.play_anchor = Some((Instant::now(), start));
+            self.last_play_dispatch_pts = Some(start);
             self.dispatch_scrub(start, true);
         } else if let Some(pts) = seek_to {
-            self.playing = false;
+            self.pause_playback();
             self.dispatch_scrub(pts, true);
         }
     }
@@ -2267,52 +2588,64 @@ impl ClipPane {
 
             ui.add_space(6.0);
             ui.checkbox(
-                &mut draft.write_kdenlive,
-                "Generate Kdenlive 1.1 project (.kdenlive) and sidecar markers",
-            );
-            ui.checkbox(
                 &mut draft.markers_only,
                 "Markers only (skip video extraction, write .kdenlive-markers.json)",
+            );
+            if draft.markers_only {
+                draft.write_kdenlive = false;
+                draft.mode_override = None;
+            }
+            ui.add_enabled(
+                !draft.markers_only,
+                egui::Checkbox::new(
+                    &mut draft.write_kdenlive,
+                    "Generate Kdenlive 1.1 project (.kdenlive) and sidecar markers",
+                ),
             );
 
             ui.horizontal(|ui| {
                 ui.label("Cut mode override:");
-                egui::ComboBox::from_id_salt("clip-export-mode-override")
-                    .selected_text(match draft.mode_override {
-                        None => "Per-clip",
-                        Some(m) => mode_short_label(m),
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut draft.mode_override, None, "Per-clip");
-                        ui.selectable_value(
-                            &mut draft.mode_override,
-                            Some(ClipCutMode::Auto),
-                            "Auto",
-                        );
-                        ui.selectable_value(
-                            &mut draft.mode_override,
-                            Some(ClipCutMode::StreamCopy),
-                            "Stream copy",
-                        );
-                        ui.selectable_value(
-                            &mut draft.mode_override,
-                            Some(ClipCutMode::FrameAccurate),
-                            "Frame-accurate",
-                        );
-                    })
-                    .response
-                    .widget_info(|| {
-                        WidgetInfo::labeled(
-                            WidgetType::ComboBox,
-                            true,
-                            "Batch export cut mode override",
-                        )
-                    });
+                ui.add_enabled_ui(!draft.markers_only, |ui| {
+                    egui::ComboBox::from_id_salt("clip-export-mode-override")
+                        .selected_text(match draft.mode_override {
+                            None => "Per-clip",
+                            Some(m) => mode_short_label(m),
+                        })
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut draft.mode_override, None, "Per-clip");
+                            ui.selectable_value(
+                                &mut draft.mode_override,
+                                Some(ClipCutMode::Auto),
+                                "Auto",
+                            );
+                            ui.selectable_value(
+                                &mut draft.mode_override,
+                                Some(ClipCutMode::StreamCopy),
+                                "Stream copy",
+                            );
+                            ui.selectable_value(
+                                &mut draft.mode_override,
+                                Some(ClipCutMode::FrameAccurate),
+                                "Frame-accurate",
+                            );
+                        })
+                        .response
+                        .widget_info(|| {
+                            WidgetInfo::labeled(
+                                WidgetType::ComboBox,
+                                !draft.markers_only,
+                                "Batch export cut mode override",
+                            )
+                        });
+                });
             });
 
             ui.add_space(10.0);
             ui.horizontal(|ui| {
-                let can_start = !draft.output_dir.trim().is_empty() && tab_id.is_some();
+                let can_start = !draft.output_dir.trim().is_empty()
+                    && tab_id.is_some()
+                    && self.export_worker.is_none()
+                    && self.retiring_exports.is_empty();
                 if ui
                     .add_enabled(can_start, egui::Button::new("Start export"))
                     .clicked()
@@ -2338,6 +2671,49 @@ impl ClipPane {
         }
         self.export_modal = if keep { Some(draft) } else { None };
     }
+}
+
+fn validate_export_receipt(
+    receipt: &ClipBundleReceipt,
+    expected_dir: Option<&Path>,
+) -> Result<(), String> {
+    let expected = expected_dir.ok_or_else(|| "Unexpected export completion".to_string())?;
+    let canon_expected = std::fs::canonicalize(expected)
+        .map_err(|e| format!("Expected export directory missing: {e}"))?;
+    let canon_actual = std::fs::canonicalize(&receipt.output_dir)
+        .map_err(|e| format!("Export receipt output directory invalid: {e}"))?;
+    if canon_actual != canon_expected {
+        return Err(format!(
+            "Export worker reported unexpected output directory: {}",
+            receipt.output_dir.display()
+        ));
+    }
+    let check_inside = |p: &Path, label: &str| -> Result<(), String> {
+        let meta = std::fs::symlink_metadata(p)
+            .map_err(|e| format!("Export receipt {label} inaccessible: {e}"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return Err(format!("Export receipt {label} is not a regular file"));
+        }
+        let canon = std::fs::canonicalize(p)
+            .map_err(|e| format!("Export receipt {label} canonicalization failed: {e}"))?;
+        if !canon.starts_with(&canon_expected) {
+            return Err(format!(
+                "Export receipt {label} escapes output directory: {}",
+                p.display()
+            ));
+        }
+        Ok(())
+    };
+    if let Some(p) = &receipt.kdenlive_project {
+        check_inside(p, ".kdenlive project")?;
+    }
+    if let Some(p) = &receipt.kdenlive_markers {
+        check_inside(p, "markers JSON")?;
+    }
+    if let Some(p) = &receipt.manifest_path {
+        check_inside(p, "manifest JSON")?;
+    }
+    Ok(())
 }
 
 fn render_status_pill(ui: &mut Ui, palette: &Palette, glyph: &str, text: &str, accent: Color32) {

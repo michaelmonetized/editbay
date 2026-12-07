@@ -122,8 +122,9 @@ complete-job release gates remain open.
   `StreamCopy`/`FrameAccurate` batch export with FD-only `+faststart` and atomic
   cancellation, and relocatable Kdenlive 1.1 / MLT 7.42.0 project + markers
   bundles. [Measured evidence](evidence/clip-workflow/README.md) verifies 2-hour
-  MP4, 1080p MP4, and cueless MKV scrubbing/export plus relocated `melt 7.42.0`
-  and isolated headless `kdenlive 26.08.3` renders. Single-video/primary-audio
+  MP4 and 1080p MP4 indexing, scrubbing, and batch export, cueless MKV demux
+  indexing fallback, plus relocated `melt 7.42.0` and isolated headless
+  `kdenlive 26.08.3` renders. Single-video/primary-audio
   clip scope, 8-bit SDR re-encode limits, physical display/hardware trials, and
   full R3 editorial gates remain open.
 

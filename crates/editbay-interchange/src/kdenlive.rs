@@ -143,6 +143,7 @@ impl XmlWriter {
                 '>' => self.push_raw("&gt;")?,
                 '"' => self.push_raw("&quot;")?,
                 '\'' => self.push_raw("&apos;")?,
+                '\r' => self.push_raw("&#xD;")?,
                 c => {
                     let mut tmp = [0u8; 4];
                     self.push_raw(c.encode_utf8(&mut tmp))?;
@@ -295,9 +296,76 @@ fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
     a.max(1)
 }
 
+fn validate_frame_rate(fps: FrameRate) -> KdenliveResult<()> {
+    if fps.numerator == 0 || fps.denominator == 0 {
+        return Err(KdenliveError::Invalid(
+            "frame rate numerator and denominator must be non-zero".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn standard_mlt_profile(
+    width: u32,
+    height: u32,
+    fps: FrameRate,
+) -> Option<(&'static str, &'static str)> {
+    let fps_tag = match (fps.numerator, fps.denominator) {
+        (24000, 1001) => "2398",
+        (24, 1) => "24",
+        (25, 1) => "25",
+        (30000, 1001) => "2997",
+        (30, 1) => "30",
+        (50, 1) => "50",
+        (60000, 1001) => "5994",
+        (60, 1) => "60",
+        _ => return None,
+    };
+    match (width, height, fps_tag) {
+        (1920, 1080, "2398") => Some(("atsc_1080p_2398", "HD 1080p 23.98 fps")),
+        (1920, 1080, "24") => Some(("atsc_1080p_24", "HD 1080p 24 fps")),
+        (1920, 1080, "25") => Some(("atsc_1080p_25", "HD 1080p 25 fps")),
+        (1920, 1080, "2997") => Some(("atsc_1080p_2997", "HD 1080p 29.97 fps")),
+        (1920, 1080, "30") => Some(("atsc_1080p_30", "HD 1080p 30 fps")),
+        (1920, 1080, "50") => Some(("atsc_1080p_50", "HD 1080p 50 fps")),
+        (1920, 1080, "5994") => Some(("atsc_1080p_5994", "HD 1080p 59.94 fps")),
+        (1920, 1080, "60") => Some(("atsc_1080p_60", "HD 1080p 60 fps")),
+        (1280, 720, "2398") => Some(("atsc_720p_2398", "HD 720p 23.98 fps")),
+        (1280, 720, "24") => Some(("atsc_720p_24", "HD 720p 24 fps")),
+        (1280, 720, "25") => Some(("atsc_720p_25", "HD 720p 25 fps")),
+        (1280, 720, "2997") => Some(("atsc_720p_2997", "HD 720p 29.97 fps")),
+        (1280, 720, "30") => Some(("atsc_720p_30", "HD 720p 30 fps")),
+        (1280, 720, "50") => Some(("atsc_720p_50", "HD 720p 50 fps")),
+        (1280, 720, "5994") => Some(("atsc_720p_5994", "HD 720p 59.94 fps")),
+        (1280, 720, "60") => Some(("atsc_720p_60", "HD 720p 60 fps")),
+        (2560, 1440, "2398") => Some(("qhd_1440p_2398", "2.5K QHD 1440p 23.98 fps")),
+        (2560, 1440, "24") => Some(("qhd_1440p_24", "2.5K QHD 1440p 24 fps")),
+        (2560, 1440, "25") => Some(("qhd_1440p_25", "2.5K QHD 1440p 25 fps")),
+        (2560, 1440, "2997") => Some(("qhd_1440p_2997", "2.5K QHD 1440p 29.97 fps")),
+        (2560, 1440, "30") => Some(("qhd_1440p_30", "2.5K QHD 1440p 30 fps")),
+        (2560, 1440, "50") => Some(("qhd_1440p_50", "2.5K QHD 1440p 50 fps")),
+        (2560, 1440, "5994") => Some(("qhd_1440p_5994", "2.5K QHD 1440p 59.94 fps")),
+        (2560, 1440, "60") => Some(("qhd_1440p_60", "2.5K QHD 1440p 60 fps")),
+        (3840, 2160, "2398") => Some(("uhd_2160p_2398", "4K UHD 2160p 23.98 fps")),
+        (3840, 2160, "24") => Some(("uhd_2160p_24", "4K UHD 2160p 24 fps")),
+        (3840, 2160, "25") => Some(("uhd_2160p_25", "4K UHD 2160p 25 fps")),
+        (3840, 2160, "2997") => Some(("uhd_2160p_2997", "4K UHD 2160p 29.97 fps")),
+        (3840, 2160, "30") => Some(("uhd_2160p_30", "4K UHD 2160p 30 fps")),
+        (3840, 2160, "50") => Some(("uhd_2160p_50", "4K UHD 2160p 50 fps")),
+        (3840, 2160, "5994") => Some(("uhd_2160p_5994", "4K UHD 2160p 59.94 fps")),
+        (3840, 2160, "60") => Some(("uhd_2160p_60", "4K UHD 2160p 60 fps")),
+        (1080, 1920, "30") => Some(("vertical_hd_30", "Vertical HD 30 fps")),
+        (1080, 1920, "60") => Some(("vertical_hd_60", "Vertical HD 60 fps")),
+        (1080, 1080, "30") => Some(("square_1080p_30", "Square 1080p 30 fps")),
+        (1080, 1080, "60") => Some(("square_1080p_60", "Square 1080p 60 fps")),
+        _ => None,
+    }
+}
+
 /// Exact `i128` rational conversion from ticks in `tb` to rounded frame count at `fps`.
 pub fn ticks_to_frames(ticks: i64, tb: TimeBase, fps: FrameRate) -> KdenliveResult<i64> {
     tb.validate()?;
+    validate_frame_rate(fps)?;
     let num = i128::from(ticks)
         .checked_mul(i128::from(tb.numerator))
         .and_then(|v| v.checked_mul(i128::from(fps.numerator)))
@@ -328,6 +396,7 @@ fn validate_relative_clip_path(rel: &str) -> KdenliveResult<()> {
     if rel.is_empty()
         || rel.starts_with('/')
         || rel.contains('\\')
+        || rel.contains(':')
         || rel.contains('\0')
         || rel
             .split('/')
@@ -371,12 +440,18 @@ pub fn render_kdenlive_xml(
 
     let first = &batch.items[0];
     let width = if first.out_width % 2 == 1 {
-        first.out_width + 1
+        first
+            .out_width
+            .checked_add(1)
+            .ok_or_else(|| KdenliveError::Invalid("clip width overflow".into()))?
     } else {
         first.out_width
     };
     let height = if first.out_height % 2 == 1 {
-        first.out_height + 1
+        first
+            .out_height
+            .checked_add(1)
+            .ok_or_else(|| KdenliveError::Invalid("clip height overflow".into()))?
     } else {
         first.out_height
     };
@@ -386,6 +461,7 @@ pub fn render_kdenlive_xml(
         ));
     }
     let fps = batch.source_frame_rate;
+    validate_frame_rate(fps)?;
     let g = gcd_u32(width, height);
     let dar_num = width / g;
     let dar_den = height / g;
@@ -397,6 +473,7 @@ pub fn render_kdenlive_xml(
         validate_relative_clip_path(&item.relative_path)?;
         XmlWriter::check_xml_text(&item.name)?;
         XmlWriter::check_xml_text(&item.notes)?;
+        XmlWriter::check_xml_text(&item.sha256)?;
         let len = clip_length_frames(item, fps)?;
         clip_lengths.push(len);
         total_frames = total_frames
@@ -460,10 +537,11 @@ pub fn render_kdenlive_xml(
     let dar_den_s = dar_den.to_string();
     let fps_num_s = fps.numerator.to_string();
     let fps_den_s = fps.denominator.to_string();
-    let profile_desc = if fps.denominator == 1 {
-        format!("{width}x{height} {}fps", fps.numerator)
-    } else {
-        format!("{width}x{height} {}/{}fps", fps.numerator, fps.denominator)
+    let std_profile = standard_mlt_profile(width, height, fps);
+    let profile_desc = match std_profile {
+        Some((_, desc)) => desc.to_string(),
+        None if fps.denominator == 1 => format!("{width}x{height} {}fps", fps.numerator),
+        None => format!("{width}x{height} {}/{}fps", fps.numerator, fps.denominator),
     };
     xml.empty_tag(
         1,
@@ -509,7 +587,7 @@ pub fn render_kdenlive_xml(
         let out_s = len.saturating_sub(1).to_string();
         let clip_type = if item.has_audio { "0" } else { "2" };
         let file_size_s = item.file_bytes.to_string();
-        let short_hash = &item.sha256[..item.sha256.len().min(16)];
+        let short_hash: String = item.sha256.chars().take(16).collect();
 
         xml.open_tag(
             1,
@@ -525,7 +603,7 @@ pub fn render_kdenlive_xml(
         xml.property(2, "kdenlive:clip_type", clip_type)?;
         xml.property(2, "kdenlive:originalurl", &item.relative_path)?;
         xml.property(2, "kdenlive:file_size", &file_size_s)?;
-        xml.property(2, "kdenlive:file_hash", short_hash)?;
+        xml.property(2, "kdenlive:file_hash", &short_hash)?;
         xml.close_tag(1, "chain")?;
     }
 
@@ -705,6 +783,9 @@ pub fn render_kdenlive_xml(
     xml.property(2, "kdenlive:docproperties.documentid", &doc_id_s)?;
     xml.property(2, "kdenlive:docproperties.kdenliveversion", "26.08.3")?;
     xml.property(2, "kdenlive:docproperties.opensequences", &seq_uuid)?;
+    if let Some((profile_name, _)) = std_profile {
+        xml.property(2, "kdenlive:docproperties.profile", profile_name)?;
+    }
     xml.property(2, "kdenlive:docproperties.uuid", &seq_uuid)?;
     xml.property(2, "kdenlive:docproperties.version", "1.1")?;
     xml.property(2, "kdenlive:docmetadata.title", project_name)?;
@@ -751,6 +832,7 @@ pub fn render_kdenlive_markers(
     source_first_pts: i64,
     fps: FrameRate,
 ) -> KdenliveResult<Vec<u8>> {
+    validate_frame_rate(fps)?;
     let mut markers = Vec::with_capacity(marks.len());
     for mark in marks {
         let start_rel = mark
@@ -832,10 +914,16 @@ pub fn export_clip_bundle<F>(
 where
     F: FnMut(ClipExportProgress) + Send,
 {
+    cancel.check()?;
+    source.check_current(cancel)?;
     if marks.is_empty() {
         return Err(KdenliveError::Invalid(
             "no clip marks selected for export".into(),
         ));
+    }
+    validate_frame_rate(index.frame_rate)?;
+    if options.write_kdenlive {
+        XmlWriter::check_xml_text(&options.project_name)?;
     }
     for mark in marks {
         mark.validate_fields()?;
@@ -856,16 +944,17 @@ where
     let kdenlive_filename = format!("{project_slug}.kdenlive");
     let manifest_filename = "clip-manifest.json".to_string();
 
-    let pinned_out = PinnedDir::open_or_create(output_dir, 0o755, false)?;
-
-    // Markers-only path: publish sidecar markers atomically without writing clips or .kdenlive.
+    // Markers-only path: pre-render before creating output_dir, then publish atomically.
     if options.markers_only {
+        let markers_bytes = render_kdenlive_markers(marks, index.first_pts, index.frame_rate)?;
+        cancel.check()?;
+        let pinned_out = PinnedDir::open_or_create(output_dir, 0o755, false)?;
         if pinned_out.entry_exists(&markers_filename)? {
             return Err(KdenliveError::Exists(
                 pinned_out.path().join(&markers_filename),
             ));
         }
-        let markers_bytes = render_kdenlive_markers(marks, index.first_pts, index.frame_rate)?;
+        cancel.check()?;
         publish_metadata_files(&pinned_out, &[(&markers_filename, markers_bytes)])?;
         return Ok(ClipBundleReceipt {
             output_dir: pinned_out.path().to_path_buf(),
@@ -877,6 +966,19 @@ where
             marker_count: marks.len(),
         });
     }
+
+    // Pre-render markers before creating output_dir or clips/ so any marker error fails cleanly.
+    let pre_markers_bytes = if options.write_kdenlive {
+        Some(render_kdenlive_markers(
+            marks,
+            index.first_pts,
+            index.frame_rate,
+        )?)
+    } else {
+        None
+    };
+
+    let pinned_out = PinnedDir::open_or_create(output_dir, 0o755, false)?;
 
     // Preflight every bundle output before creating clips/ or doing any media work.
     if pinned_out.entry_exists("clips")? {
@@ -921,9 +1023,10 @@ where
         jobs: options.jobs,
     };
 
+    cancel.check()?;
     // Atomically claim clips/ via mkdirat so concurrent runs cannot interleave.
     let clips_dir = pinned_out.create_subdir_exclusive("clips", 0o755)?;
-    let batch = run_clip_batch(
+    let batch = match run_clip_batch(
         source,
         index,
         &clips_dir,
@@ -931,32 +1034,68 @@ where
         &plan,
         cancel,
         on_progress,
-    )?;
-
-    let mut metadata_payloads: Vec<(&str, Vec<u8>)> = Vec::with_capacity(3);
-    if options.write_kdenlive {
-        let seq_uuid = Uuid::new_v4();
-        let doc_id = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(1);
-        let xml_bytes = render_kdenlive_xml(&options.project_name, &batch, seq_uuid, doc_id)?;
-        let markers_bytes = render_kdenlive_markers(marks, index.first_pts, index.frame_rate)?;
-        metadata_payloads.push((&kdenlive_filename, xml_bytes));
-        metadata_payloads.push((&markers_filename, markers_bytes));
-    }
-    let manifest = ClipBundleManifest {
-        schema_version: 1,
-        project_name: options.project_name.clone(),
-        project_slug,
-        kdenlive_project: options.write_kdenlive.then(|| kdenlive_filename.clone()),
-        kdenlive_markers: options.write_kdenlive.then(|| markers_filename.clone()),
-        batch: batch.clone(),
+    ) {
+        Ok(batch) => batch,
+        Err(err) => {
+            let _ = pinned_out.rmdir_entry("clips");
+            let _ = pinned_out.sync();
+            return Err(err.into());
+        }
     };
-    let manifest_bytes = render_clip_manifest(&manifest)?;
-    metadata_payloads.push((&manifest_filename, manifest_bytes));
 
-    publish_metadata_files(&pinned_out, &metadata_payloads)?;
+    let rollback_clips = |batch_ref: &ClipBatchReceipt| {
+        for item in batch_ref.items.iter().rev() {
+            if let Some((dev, ino)) = item.published_dev_ino {
+                let _ = clips_dir.unlink_if_same_inode(&item.output_filename, dev, ino);
+            }
+        }
+        let _ = clips_dir.sync();
+        let _ = pinned_out.rmdir_entry("clips");
+        let _ = pinned_out.sync();
+    };
+
+    let publish_res: KdenliveResult<()> = (|| {
+        cancel.check()?;
+        let mut metadata_payloads: Vec<(&str, Vec<u8>)> = Vec::with_capacity(3);
+        if options.write_kdenlive {
+            let seq_uuid = Uuid::new_v4();
+            let doc_id = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(1);
+            let xml_bytes = render_kdenlive_xml(&options.project_name, &batch, seq_uuid, doc_id)?;
+            let markers_bytes = match pre_markers_bytes {
+                Some(bytes) => bytes,
+                None => render_kdenlive_markers(marks, index.first_pts, index.frame_rate)?,
+            };
+            metadata_payloads.push((&kdenlive_filename, xml_bytes));
+            metadata_payloads.push((&markers_filename, markers_bytes));
+        }
+        // Keep portable clip-manifest.json free of local host directory paths (basename only).
+        let mut portable_batch = batch.clone();
+        if let Some(fname) = portable_batch.source_path.file_name() {
+            portable_batch.source_path = PathBuf::from(fname);
+        }
+        let manifest = ClipBundleManifest {
+            schema_version: 1,
+            project_name: options.project_name.clone(),
+            project_slug,
+            kdenlive_project: options.write_kdenlive.then(|| kdenlive_filename.clone()),
+            kdenlive_markers: options.write_kdenlive.then(|| markers_filename.clone()),
+            batch: portable_batch,
+        };
+        let manifest_bytes = render_clip_manifest(&manifest)?;
+        metadata_payloads.push((&manifest_filename, manifest_bytes));
+
+        cancel.check()?;
+        publish_metadata_files(&pinned_out, &metadata_payloads)?;
+        Ok(())
+    })();
+
+    if let Err(err) = publish_res {
+        rollback_clips(&batch);
+        return Err(err);
+    }
 
     Ok(ClipBundleReceipt {
         output_dir: pinned_out.path().to_path_buf(),

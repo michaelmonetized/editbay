@@ -11,14 +11,14 @@ fixtures, `.ebidx` caches, or rendered media outputs are committed.
 
 | Fixture / Check | Measured Result | Receipt |
 | --- | --- | --- |
-| 2h 658 MB MP4 (`-bf 2`, 3,600 keyframes) index | `0.96 ms` fingerprint, `387.6 ms` cold, `0.34 ms` warm (`104.6 KiB`, `VmHWM 91.1 MiB`) | [`index.json`](index.json) |
-| 5m 592 MB 1080p MP4 (`-bf 2`, 150 keyframes) index | `144.7 ms` cold, `0.027 ms` warm (`4.5 KiB`) | [`index.json`](index.json) |
-| 30s cueless/live MKV demux fallback | `4.96 ms`, exact `30,000 ms`, `15/15` keyframes | [`index.json`](index.json) |
-| 2h MP4 scrubbing (50 non-monotonic jumps) | Mode 0 p95 `1.09 ms`; Mode 1 p95 `9.39 ms`; **3/3 exact RGBA SHA-256** vs `ffmpeg`; step-prev LRU p95 `0.008 ms` | [`scrub-2h.json`](scrub-2h.json) |
-| 1080p MP4 scrubbing (960×540 preview, 50 jumps) | Mode 0 p95 `4.77 ms`; Mode 1 p95 `100.19 ms`; **3/3 exact RGBA SHA-256** vs `ffmpeg`; step-prev LRU p95 `0.091 ms` | [`scrub-1080p.json`](scrub-1080p.json) |
-| 20-clip pure `StreamCopy` batch (`--jobs 4`) | `89.2 ms` wall, `20/20` `moov`-first + clean decode + audible audio + SHA-256, overwrite refused, source unchanged | [`batch-copy.json`](batch-copy.json) |
-| 20-clip mixed `Auto` batch (10 copy + 10 re-encode, `112.7 MB`, `--jobs 4`) | `3.18 s` wall, `20/20` QC passed, max A/V delta `0.077 s`, overwrite refused, source unchanged | [`batch-mixed.json`](batch-mixed.json) |
-| Relocated Kdenlive hand-off (`melt 7.42.0` + isolated headless `kdenlive 26.08.3`) | `melt` XML + `5.0 s` render passed (`4.34 s`); `kdenlive --render` exited `0` in `20.67 s` with `99.2 s` MP4 (`av_delta 0.0 s`, `moov` first, clean decode) | [`kdenlive-verify.json`](kdenlive-verify.json) |
+| 2h 658 MB MP4 (`-bf 2`, 3,600 keyframes) index | `1.69 ms` fingerprint, `391.0 ms` cold, `0.34 ms` warm (`102.2 KiB`, `VmHWM 91.7 MiB`) | [`index.json`](index.json) |
+| 5m 592 MB 1080p MP4 (`-bf 2`, 150 keyframes) index | `154.6 ms` cold, `0.026 ms` warm (`4.5 KiB`) | [`index.json`](index.json) |
+| 30s cueless/live MKV demux indexing fallback | `4.09 ms`, exact `30,000 ms`, `15/15` keyframes | [`index.json`](index.json) |
+| 2h MP4 scrubbing (50 unique non-monotonic cold jumps) | Mode 0 p95 `1.15 ms`; Mode 1 p95 `13.42 ms` (fresh scrubber); **3/3 exact RGBA SHA-256** vs `ffmpeg`; step-prev LRU p95 `0.009 ms`; in-flight preempt `0.011 ms` | [`scrub-2h.json`](scrub-2h.json) |
+| 1080p MP4 scrubbing (960×540 preview, 50 unique cold jumps) | Mode 0 p95 `7.79 ms`; Mode 1 p95 `189.48 ms` (fresh scrubber); **3/3 exact RGBA SHA-256** vs `ffmpeg` (BT.709); step-prev LRU p95 `0.093 ms`; in-flight preempt `0.87 ms` | [`scrub-1080p.json`](scrub-1080p.json) |
+| 20-clip pure `StreamCopy` batch (`--jobs 4`) | `111.9 ms` wall, `20/20` `moov`-first + clean decode + audible audio + SHA-256, overwrite refused (hashes intact), source unchanged | [`batch-copy.json`](batch-copy.json) |
+| 20-clip mixed `Auto` batch (10 copy + 10 re-encode, `112.7 MB`, `--jobs 4`) | `3.07 s` wall, `20/20` QC passed, max A/V delta `0.077 s`, overwrite refused (hashes intact), source unchanged | [`batch-mixed.json`](batch-mixed.json) |
+| Relocated Kdenlive hand-off (`melt 7.42.0` + isolated headless `kdenlive 26.08.3`) | `melt` XML + `5.0 s` `1080p30` render passed (`4.35 s`); `kdenlive --render` exited `0` in `12.90 s` with `1920×1080 @ 30/1 fps`, `71.33 s` MP4 (`av_delta 0.005 s`, `moov` first, clean decode) | [`kdenlive-verify.json`](kdenlive-verify.json) |
 
 ## Workspace Checks
 
@@ -33,6 +33,22 @@ fixtures, `.ebidx` caches, or rendered media outputs are committed.
 ## Reproducing Locally
 
 ```bash
+mkdir -p artifacts/clip-workflow-bench
+# 1) Synthesize the 3 deterministic test fixtures
+ffmpeg -hide_banner -v error -y -f lavfi -i testsrc2=size=320x180:rate=30:duration=7200 \
+  -f lavfi -i sine=frequency=440:sample_rate=48000:duration=7200 \
+  -c:v libx264 -preset ultrafast -g 60 -keyint_min 60 -sc_threshold 0 -bf 2 -pix_fmt yuv420p \
+  -c:a aac -b:a 128k -movflags +faststart artifacts/clip-workflow-bench/stream_2h_320x180.mp4
+ffmpeg -hide_banner -v error -y -f lavfi -i testsrc2=size=1920x1080:rate=30:duration=300 \
+  -f lavfi -i sine=frequency=523.25:sample_rate=48000:duration=300 \
+  -c:v libx264 -preset ultrafast -g 60 -keyint_min 60 -sc_threshold 0 -bf 2 -pix_fmt yuv420p \
+  -c:a aac -b:a 128k -movflags +faststart artifacts/clip-workflow-bench/stream_5m_1080p.mp4
+ffmpeg -hide_banner -v error -y -f lavfi -i testsrc2=size=640x360:rate=30:duration=30 \
+  -f lavfi -i sine=frequency=330:sample_rate=48000:duration=30 \
+  -c:v libx264 -preset ultrafast -g 60 -keyint_min 60 -sc_threshold 0 -bf 0 -pix_fmt yuv420p \
+  -c:a aac -b:a 128k -f matroska -live 1 artifacts/clip-workflow-bench/cueless_30s.mkv
+
+# 2) Build and run the release benchmark + live melt/kdenlive verification harness
 cargo build --release --locked -p editbay-cli -p editbay-lab
 ./target/release/editbay-lab clip-workflow \
   ./target/release/editbay \

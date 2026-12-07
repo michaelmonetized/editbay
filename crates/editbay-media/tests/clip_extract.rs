@@ -810,14 +810,9 @@ fn refuses_overwrite_dangling_symlink_source_alias_and_leaves_zero_temp_on_cance
         matches!(cancel_res, Err(Error::Cancelled)),
         "expected Cancelled, got {cancel_res:?}"
     );
-    for entry in fs::read_dir(&cancel_dir).unwrap() {
+    if let Some(entry) = fs::read_dir(&cancel_dir).unwrap().next() {
         let entry = entry.unwrap();
         let fname = entry.file_name().to_string_lossy().into_owned();
-        assert!(
-            !fname.starts_with(".editbay-tmp"),
-            "temp file leaked after cancel: {fname}"
-        );
-        // Any clip that completed before cancel must be a valid decodable MP4
-        let _ = verify_clean_decode_and_probe(&entry.path());
+        panic!("cancelled batch left file behind instead of rolling back: {fname}");
     }
 }

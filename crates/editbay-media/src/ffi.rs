@@ -153,6 +153,7 @@ unsafe extern "C" {
         mode: c_int,
         target_pts: i64,
         keyframe_pts: i64,
+        keyframe_dts: i64,
         nominal_frame_ticks: i64,
         latest_serial: *const std::sync::atomic::AtomicU64,
         request_serial: u64,
@@ -162,6 +163,7 @@ unsafe extern "C" {
     ) -> c_int;
     fn eb_scrubber_step_next(
         scrubber: *mut c_void,
+        expected_pts: i64,
         latest_serial: *const std::sync::atomic::AtomicU64,
         request_serial: u64,
         rgba_out: *mut u8,
@@ -172,6 +174,7 @@ unsafe extern "C" {
         scrubber: *mut c_void,
         current_pts: i64,
         prev_keyframe_pts: i64,
+        prev_keyframe_dts: i64,
         latest_serial: *const std::sync::atomic::AtomicU64,
         request_serial: u64,
         rgba_out: *mut u8,
@@ -1052,6 +1055,32 @@ pub(crate) fn worker_limits() -> Result<()> {
     Ok(())
 }
 
+pub fn apply_export_worker_limits() -> Result<()> {
+    // Allow generous virtual memory for multi-threaded libx264 batch workers while keeping
+    // an OS-enforced ceiling against hostile media memory/CPU/FD exhaustion.
+    const EXPORT_VM_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+    const EXPORT_CPU_SECS: u64 = 7_200;
+    const EXPORT_NOFILE: u64 = 1_024;
+    for (resource, budget) in [
+        (libc::RLIMIT_AS, EXPORT_VM_BYTES),
+        (libc::RLIMIT_CPU, EXPORT_CPU_SECS),
+        (libc::RLIMIT_NOFILE, EXPORT_NOFILE),
+    ] {
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        if unsafe { libc::getrlimit(resource, &mut limit) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        limit.rlim_cur = limit.rlim_cur.min(budget).min(limit.rlim_max);
+        if unsafe { libc::setrlimit(resource, &limit) } != 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn effective_uid() -> u32 {
     unsafe { libc::geteuid() }
 }
@@ -1277,14 +1306,23 @@ impl NativeScrubber {
             )
         };
         let pointer = NonNull::new(ptr).ok_or_else(|| map_clip_error(code, &cancel))?;
-        Ok(Self {
+        let mut scrubber = Self {
             pointer,
             cancel,
-            dst_width: u32::try_from(dst_w)
-                .map_err(|_| Error::Invalid("invalid preview width".into()))?,
-            dst_height: u32::try_from(dst_h)
-                .map_err(|_| Error::Invalid("invalid preview height".into()))?,
-        })
+            dst_width: 0,
+            dst_height: 0,
+        };
+        let dst_width = u32::try_from(dst_w)
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| Error::Invalid("invalid preview width".into()))?;
+        let dst_height = u32::try_from(dst_h)
+            .ok()
+            .filter(|&v| v > 0)
+            .ok_or_else(|| Error::Invalid("invalid preview height".into()))?;
+        scrubber.dst_width = dst_width;
+        scrubber.dst_height = dst_height;
+        Ok(scrubber)
     }
 
     pub(crate) fn seed_keyframes(&mut self, pts: &[i64], dts: &[i64], pos: &[i64]) -> Result<()> {
@@ -1315,6 +1353,7 @@ impl NativeScrubber {
         exact: bool,
         target_pts: i64,
         keyframe_pts: i64,
+        keyframe_dts: i64,
         nominal_frame_ticks: i64,
         latest_serial: Option<&std::sync::atomic::AtomicU64>,
         request_serial: u64,
@@ -1330,6 +1369,7 @@ impl NativeScrubber {
                 c_int::from(exact),
                 target_pts,
                 keyframe_pts,
+                keyframe_dts,
                 nominal_frame_ticks,
                 serial_ptr,
                 request_serial,
@@ -1347,6 +1387,7 @@ impl NativeScrubber {
 
     pub(crate) fn step_next(
         &mut self,
+        expected_pts: i64,
         latest_serial: Option<&std::sync::atomic::AtomicU64>,
         request_serial: u64,
         rgba: &mut [u8],
@@ -1358,6 +1399,7 @@ impl NativeScrubber {
         let code = unsafe {
             eb_scrubber_step_next(
                 self.pointer.as_ptr(),
+                expected_pts,
                 serial_ptr,
                 request_serial,
                 rgba.as_mut_ptr(),
@@ -1372,10 +1414,12 @@ impl NativeScrubber {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn step_prev(
         &mut self,
         current_pts: i64,
         prev_keyframe_pts: i64,
+        prev_keyframe_dts: i64,
         latest_serial: Option<&std::sync::atomic::AtomicU64>,
         request_serial: u64,
         rgba: &mut [u8],
@@ -1389,6 +1433,7 @@ impl NativeScrubber {
                 self.pointer.as_ptr(),
                 current_pts,
                 prev_keyframe_pts,
+                prev_keyframe_dts,
                 serial_ptr,
                 request_serial,
                 rgba.as_mut_ptr(),
@@ -1457,6 +1502,7 @@ unsafe extern "C" {
         ex: *mut EBClipExtractor,
         output_fd: c_int,
         target_kf_pts: i64,
+        target_kf_dts: i64,
         end_tick: i64,
         nominal_frame_ticks: i64,
         fps_num: i32,
@@ -1497,6 +1543,7 @@ impl Drop for NativeClipExtractor {
 
 pub(crate) struct ExtractCopyParams<'a> {
     pub target_kf_pts: i64,
+    pub target_kf_dts: i64,
     pub end_tick: i64,
     pub nominal_frame_ticks: i64,
     pub fps_num: i32,
@@ -1610,6 +1657,7 @@ impl NativeClipExtractor {
                 self.pointer.as_ptr(),
                 output_file.as_raw_fd(),
                 params.target_kf_pts,
+                params.target_kf_dts,
                 params.end_tick,
                 params.nominal_frame_ticks,
                 params.fps_num,

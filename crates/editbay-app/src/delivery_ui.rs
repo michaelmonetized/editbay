@@ -451,13 +451,17 @@ impl DeliveryPane {
                                 Phase::VerifyingSound => 0.9 + 0.09 * progress.samples as f32 / progress.total_samples.max(1) as f32,
                                 Phase::VerifyingFile | Phase::Publishing | Phase::Complete => 0.99,
                                 Phase::Preparing => 0.,
-                            };
+                            }
+                            .clamp(0.0, 1.0);
                             let pct = (fraction * 100.0).round() as u32;
-                            ui.add(
-                                egui::ProgressBar::new(fraction)
-                                    .fill(ui.visuals().selection.stroke.color)
-                                    .text(format!("{pct}%")),
-                            );
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::ProgressBar::new(fraction)
+                                        .desired_width(220.0)
+                                        .fill(ui.visuals().selection.stroke.color),
+                                );
+                                ui.label(format!("{pct}%"));
+                            });
                         }
                         let cancel = ui.add_enabled(job.control.cancellable(), egui::Button::new("Cancel export"));
                         preview.observe_control(&format!("cancel-export:{}", job.id), &cancel, ui);

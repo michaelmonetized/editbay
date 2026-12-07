@@ -5,6 +5,7 @@ use crate::kdenlive::{ClipBundleOptions, ClipBundleReceipt, export_clip_bundle};
 use editbay_core::{ClipCutMode, ClipMark};
 use editbay_media::{
     Cancellation,
+    atomic_fs::PinnedDir,
     clip_extract::ClipExportProgress,
     clip_index::{ClipSource, IndexOptions, open_or_build_seek_index},
 };
@@ -13,7 +14,7 @@ use std::{
     collections::VecDeque,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
     sync::{Arc, Mutex, mpsc},
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -58,33 +59,42 @@ fn write_json_line(writer: &mut impl Write, value: &impl Serialize) -> std::io::
 
 fn read_bounded_line(reader: &mut impl BufRead, out: &mut String) -> std::io::Result<usize> {
     out.clear();
-    let mut total = 0usize;
+    let mut raw = Vec::new();
     loop {
-        let buf = reader.fill_buf()?;
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
         if buf.is_empty() {
-            return Ok(total);
+            break;
         }
         let newline = buf.iter().position(|&b| b == b'\n');
         let take = newline.map(|i| i + 1).unwrap_or(buf.len());
-        if total + take > MAX_LINE_BYTES {
+        if raw.len().saturating_add(take) > MAX_LINE_BYTES {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
                 "export worker line exceeds budget",
             ));
         }
-        let chunk = std::str::from_utf8(&buf[..take])
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        out.push_str(chunk);
+        raw.extend_from_slice(&buf[..take]);
         reader.consume(take);
-        total += take;
         if newline.is_some() {
-            return Ok(total);
+            break;
         }
     }
+    let total = raw.len();
+    if total > 0 {
+        let decoded = String::from_utf8(raw)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        *out = decoded;
+    }
+    Ok(total)
 }
 
 /// Entrypoint for `--clip-export-worker`.
 pub fn serve_export_worker() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    editbay_media::apply_export_worker_limits()?;
     let mut stdin = BufReader::new(std::io::stdin());
     let mut line = String::new();
     let n = read_bounded_line(&mut stdin, &mut line)?;
@@ -114,20 +124,25 @@ pub fn serve_export_worker() -> std::result::Result<(), Box<dyn std::error::Erro
         .name("editbay-export-ctrl".into())
         .spawn(move || {
             let mut next = String::new();
-            while let Ok(got) = read_bounded_line(&mut stdin, &mut next) {
-                if got == 0 {
-                    watcher_cancel.cancel();
-                    break;
-                }
-                if let Ok(ExportWorkerCommand::Cancel) = serde_json::from_str(next.trim()) {
-                    watcher_cancel.cancel();
-                    break;
+            loop {
+                match read_bounded_line(&mut stdin, &mut next) {
+                    Ok(0) | Err(_) => {
+                        watcher_cancel.cancel();
+                        break;
+                    }
+                    Ok(_) => {
+                        if let Ok(ExportWorkerCommand::Cancel) = serde_json::from_str(next.trim()) {
+                            watcher_cancel.cancel();
+                            break;
+                        }
+                    }
                 }
             }
         })?;
 
     let stdout = Arc::new(Mutex::new(std::io::stdout()));
     let prog_stdout = stdout.clone();
+    let prog_cancel = cancel.clone();
     let res = (|| -> crate::kdenlive::KdenliveResult<ClipBundleReceipt> {
         let source = ClipSource::open(&source_path, &cancel)?;
         let loaded = open_or_build_seek_index(
@@ -152,8 +167,11 @@ pub fn serve_export_worker() -> std::result::Result<(), Box<dyn std::error::Erro
             },
             &cancel,
             move |progress| {
-                if let Ok(mut out) = prog_stdout.lock() {
-                    let _ = write_json_line(&mut *out, &ExportWorkerEvent::Progress { progress });
+                if let Ok(mut out) = prog_stdout.lock()
+                    && write_json_line(&mut *out, &ExportWorkerEvent::Progress { progress })
+                        .is_err()
+                {
+                    prog_cancel.cancel();
                 }
             },
         )
@@ -194,12 +212,14 @@ pub fn serve_export_worker() -> std::result::Result<(), Box<dyn std::error::Erro
 pub struct ClipExportWorker {
     child: Option<Child>,
     cmd_tx: Option<mpsc::SyncSender<ExportWorkerCommand>>,
-    events_rx: mpsc::Receiver<std::result::Result<ExportWorkerEvent, String>>,
+    events_rx: Option<mpsc::Receiver<std::result::Result<ExportWorkerEvent, String>>>,
     stderr_tail: Arc<Mutex<VecDeque<u8>>>,
+    exit_status: Option<ExitStatus>,
     writer_thread: Option<JoinHandle<()>>,
     reader_thread: Option<JoinHandle<()>>,
-    stderr_thread: Option<JoinHandle<()>>,
+    reap_thread: Option<JoinHandle<()>>,
     cancelled_at: Option<Instant>,
+    killed: bool,
     output_dir: PathBuf,
 }
 
@@ -219,22 +239,28 @@ impl ClipExportWorker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| std::io::Error::other("export worker missing stdin"))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| std::io::Error::other("export worker missing stdout"))?;
-        let mut stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| std::io::Error::other("export worker missing stderr"))?;
+
+        let cleanup_child = |c: &mut Child| {
+            let _ = c.kill();
+            let _ = c.wait();
+        };
+
+        let Some(stdin) = child.stdin.take() else {
+            cleanup_child(&mut child);
+            return Err(std::io::Error::other("export worker missing stdin"));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            cleanup_child(&mut child);
+            return Err(std::io::Error::other("export worker missing stdout"));
+        };
+        let Some(mut stderr) = child.stderr.take() else {
+            cleanup_child(&mut child);
+            return Err(std::io::Error::other("export worker missing stderr"));
+        };
 
         let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
         let tail_clone = stderr_tail.clone();
-        let stderr_thread = std::thread::Builder::new()
+        let stderr_thread = match std::thread::Builder::new()
             .name("editbay-clipexp-stderr".into())
             .spawn(move || {
                 let mut buf = [0u8; 2048];
@@ -249,11 +275,17 @@ impl ClipExportWorker {
                         }
                     }
                 }
-            })?;
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                cleanup_child(&mut child);
+                return Err(err);
+            }
+        };
 
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<ExportWorkerCommand>(4);
         let _ = cmd_tx.try_send(start);
-        let writer_thread = std::thread::Builder::new()
+        let writer_thread = match std::thread::Builder::new()
             .name("editbay-clipexp-stdin".into())
             .spawn(move || {
                 let mut stdin = stdin;
@@ -263,10 +295,18 @@ impl ClipExportWorker {
                         break;
                     }
                 }
-            })?;
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                drop(cmd_tx);
+                cleanup_child(&mut child);
+                let _ = stderr_thread.join();
+                return Err(err);
+            }
+        };
 
         let (events_tx, events_rx) = mpsc::sync_channel(64);
-        let reader_thread = std::thread::Builder::new()
+        let reader_thread = match std::thread::Builder::new()
             .name("editbay-clipexp-stdout".into())
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
@@ -301,20 +341,35 @@ impl ClipExportWorker {
                         }
                     }
                 }
+                // Wait for stderr drain before dropping events_tx so stderr_summary() is complete
+                // when callers observe Disconnected.
+                let _ = stderr_thread.join();
+                drop(events_tx);
                 if let Some(w) = &wake {
                     w();
                 }
-            })?;
+            }) {
+            Ok(h) => h,
+            Err(err) => {
+                drop(cmd_tx);
+                drop(events_rx);
+                cleanup_child(&mut child);
+                let _ = writer_thread.join();
+                return Err(err);
+            }
+        };
 
         Ok(Self {
             child: Some(child),
             cmd_tx: Some(cmd_tx),
-            events_rx,
+            events_rx: Some(events_rx),
             stderr_tail,
+            exit_status: None,
             writer_thread: Some(writer_thread),
             reader_thread: Some(reader_thread),
-            stderr_thread: Some(stderr_thread),
+            reap_thread: None,
             cancelled_at: None,
+            killed: false,
             output_dir,
         })
     }
@@ -323,7 +378,10 @@ impl ClipExportWorker {
         &self,
     ) -> std::result::Result<std::result::Result<ExportWorkerEvent, String>, mpsc::TryRecvError>
     {
-        self.events_rx.try_recv()
+        match self.events_rx.as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => Err(mpsc::TryRecvError::Disconnected),
+        }
     }
 
     pub fn stderr_summary(&self) -> String {
@@ -338,6 +396,21 @@ impl ClipExportWorker {
             .unwrap_or_default()
     }
 
+    pub fn exit_status(&mut self) -> Option<ExitStatus> {
+        if self.exit_status.is_none()
+            && let Some(child) = self.child.as_mut()
+            && let Ok(Some(status)) = child.try_wait()
+        {
+            self.exit_status = Some(status);
+            self.child = None;
+            self.cmd_tx = None;
+            if !status.success() {
+                self.spawn_sweep_only();
+            }
+        }
+        self.exit_status
+    }
+
     pub fn request_cancel(&mut self) {
         if self.cancelled_at.is_none() {
             if let Some(tx) = self.cmd_tx.take() {
@@ -347,17 +420,47 @@ impl ClipExportWorker {
         }
     }
 
+    /// Drop unread events receiver and initiate cooperative cancellation + 2s kill deadline.
+    pub fn retire(&mut self) {
+        self.events_rx = None;
+        self.request_cancel();
+    }
+
+    /// Check the 2-second cancellation deadline for an active UI export; returns true if
+    /// escalated to SIGKILL + temp sweep.
+    pub fn poll_cancel_escalation(&mut self) -> bool {
+        if !self.killed
+            && self.child.is_some()
+            && self
+                .cancelled_at
+                .is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
+        {
+            self.kill_and_sweep();
+            return true;
+        }
+        false
+    }
+
     pub fn poll_retired(&mut self) -> bool {
+        self.events_rx = None;
+        if self.child.is_some() && self.cancelled_at.is_none() {
+            self.request_cancel();
+        }
         if let Some(child) = self.child.as_mut() {
             match child.try_wait() {
-                Ok(Some(_)) => {
+                Ok(Some(status)) => {
+                    self.exit_status = Some(status);
                     self.child = None;
                     self.cmd_tx = None;
+                    if !status.success() {
+                        self.spawn_sweep_only();
+                    }
                 }
                 Ok(None) => {
-                    if self
-                        .cancelled_at
-                        .is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
+                    if !self.killed
+                        && self
+                            .cancelled_at
+                            .is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
                     {
                         self.kill_and_sweep();
                     }
@@ -376,8 +479,8 @@ impl ClipExportWorker {
             .reader_thread
             .as_ref()
             .is_none_or(JoinHandle::is_finished);
-        let s = self
-            .stderr_thread
+        let reap = self
+            .reap_thread
             .as_ref()
             .is_none_or(JoinHandle::is_finished);
         if w && let Some(h) = self.writer_thread.take() {
@@ -386,44 +489,87 @@ impl ClipExportWorker {
         if r && let Some(h) = self.reader_thread.take() {
             let _ = h.join();
         }
-        if s && let Some(h) = self.stderr_thread.take() {
+        if reap && let Some(h) = self.reap_thread.take() {
             let _ = h.join();
         }
-        self.child.is_none() && w && r && s
+        self.child.is_none() && w && r && reap
+    }
+
+    fn spawn_sweep_only(&mut self) {
+        if self.reap_thread.is_some() || self.output_dir.as_os_str().is_empty() {
+            return;
+        }
+        let out_dir = self.output_dir.clone();
+        match std::thread::Builder::new()
+            .name("editbay-clipexp-sweep".into())
+            .spawn(move || {
+                sweep_stage_temps(&out_dir);
+                sweep_stage_temps(&out_dir.join("clips"));
+            }) {
+            Ok(h) => self.reap_thread = Some(h),
+            Err(_) => {
+                sweep_stage_temps(&self.output_dir);
+                sweep_stage_temps(&self.output_dir.join("clips"));
+            }
+        }
     }
 
     fn kill_and_sweep(&mut self) {
+        self.events_rx = None;
         self.cmd_tx = None;
+        self.killed = true;
         let out_dir = self.output_dir.clone();
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
-            let _ = std::thread::Builder::new()
+            let slot = Arc::new(Mutex::new(Some(child)));
+            let slot_bg = slot.clone();
+            match std::thread::Builder::new()
                 .name("editbay-clipexp-reap".into())
                 .spawn(move || {
-                    let _ = child.wait();
+                    if let Ok(mut guard) = slot_bg.lock()
+                        && let Some(mut c) = guard.take()
+                    {
+                        let _ = c.wait();
+                    }
                     sweep_stage_temps(&out_dir);
                     sweep_stage_temps(&out_dir.join("clips"));
-                });
+                }) {
+                Ok(h) => self.reap_thread = Some(h),
+                Err(_) => {
+                    if let Ok(mut guard) = slot.lock()
+                        && let Some(mut c) = guard.take()
+                    {
+                        let _ = c.wait();
+                    }
+                    sweep_stage_temps(&self.output_dir);
+                    sweep_stage_temps(&self.output_dir.join("clips"));
+                }
+            }
         }
     }
 }
 
 fn sweep_stage_temps(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
+    let Ok(pinned) = PinnedDir::open_existing(dir) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(pinned.path()) else {
         return;
     };
     for entry in entries.flatten() {
         let name = entry.file_name();
-        let name_str = name.to_string_lossy();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
         if name_str.starts_with(".editbay-stage-") && name_str.ends_with(".tmp") {
-            let _ = std::fs::remove_file(entry.path());
+            let _ = pinned.unlink_entry(name_str);
         }
     }
 }
 
 impl Drop for ClipExportWorker {
     fn drop(&mut self) {
-        self.request_cancel();
+        self.retire();
         self.kill_and_sweep();
     }
 }

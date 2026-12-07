@@ -1,6 +1,6 @@
 use editbay_core::{
-    ClipCutMode, ClipMark, DocumentCommand, DocumentEditor, DocumentVersion, TimeBase, load,
-    ordered_marks_for_source, save_if_unchanged, split_clip_mark,
+    ClipCutMode, ClipMark, DocumentCommand, DocumentEditor, DocumentVersion, FrameRate, TimeBase,
+    load, ordered_marks_for_source, save_if_unchanged, split_clip_mark,
 };
 use editbay_interchange::kdenlive::{ClipBundleOptions, export_clip_bundle};
 use editbay_media::{
@@ -8,6 +8,7 @@ use editbay_media::{
     clip_extract::{ClipExportStatus, probe_stream_copy_support},
     clip_index::{ClipScrubber, ClipSource, IndexOptions, open_or_build_seek_index},
 };
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
@@ -71,36 +72,36 @@ fn parse_mode(value: &str) -> Result<ClipCutMode, Box<dyn std::error::Error>> {
     }
 }
 
-fn has_help_flag(args: &[OsString]) -> bool {
-    args.iter().any(|a| a == "--help" || a == "-h")
+fn is_help_token(arg: &OsString) -> bool {
+    arg == "--help" || arg == "-h"
 }
 
 pub fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     let cmd = args.first().and_then(|s| s.to_str()).unwrap_or("");
     match cmd {
         "clip-index" => {
-            if has_help_flag(&args[1..]) {
+            if args.get(1).is_some_and(is_help_token) {
                 print!("{CLIP_INDEX_HELP}");
                 return Ok(());
             }
             run_clip_index(&args[1..])
         }
         "clip-seek" => {
-            if has_help_flag(&args[1..]) {
+            if args.get(1).is_some_and(is_help_token) {
                 print!("{CLIP_SEEK_HELP}");
                 return Ok(());
             }
             run_clip_seek(&args[1..])
         }
         "clip-marks" => {
-            if args.len() == 1 || has_help_flag(&args[1..]) {
+            if args.len() == 1 || args.get(1).is_some_and(is_help_token) {
                 print!("{CLIP_MARKS_HELP}");
                 return Ok(());
             }
             run_clip_marks(&args[1..])
         }
         "clip-export" => {
-            if has_help_flag(&args[1..]) {
+            if args.get(1).is_some_and(is_help_token) {
                 print!("{CLIP_EXPORT_HELP}");
                 return Ok(());
             }
@@ -110,16 +111,63 @@ pub fn run(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     }
 }
 
+#[derive(Serialize)]
+struct ClipIndexOutput<'a> {
+    source: &'a Path,
+    stream_index: u32,
+    audio_stream_index: Option<u32>,
+    width: u32,
+    height: u32,
+    time_base: TimeBase,
+    frame_rate: FrameRate,
+    keyframe_count: usize,
+    total_video_packets: u64,
+    first_pts: i64,
+    last_pts: i64,
+    end_pts: i64,
+    duration_ms: u64,
+    fastpath_container: bool,
+    cache_hit: bool,
+    cache_path: Option<PathBuf>,
+    cache_bytes: Option<u64>,
+    cache_warning: Option<String>,
+    elapsed_ms: f64,
+    stream_copy_supported: bool,
+    stream_copy_reason: Option<String>,
+}
+
+#[derive(Serialize)]
+struct ClipSeekOutput<'a> {
+    source: &'a Path,
+    requested_ms: u64,
+    target_pts: i64,
+    decoded_pts: i64,
+    decoded_ms: i64,
+    exact: bool,
+    keyframe_aligned: bool,
+    width: u32,
+    height: u32,
+    rgba_bytes: usize,
+    rgba_sha256: String,
+    index_cache_hit: bool,
+    seek_elapsed_ms: f64,
+}
+
 fn run_clip_index(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     if args.is_empty() {
         return Err(format!("missing SOURCE\n\n{CLIP_INDEX_HELP}").into());
     }
     let source_path = Path::new(&args[0]);
+    let _ = as_str(&args[0], "source path")?;
     let mut stream: Option<u32> = None;
     let mut cache_dir: Option<PathBuf> = None;
     let mut i = 1;
     while i < args.len() {
         match as_str(&args[i], "flag")? {
+            "-h" | "--help" => {
+                print!("{CLIP_INDEX_HELP}");
+                return Ok(());
+            }
             "--stream" => {
                 i += 1;
                 let v = args.get(i).ok_or("--stream requires a stream index")?;
@@ -128,6 +176,7 @@ fn run_clip_index(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
             "--cache-dir" => {
                 i += 1;
                 let v = args.get(i).ok_or("--cache-dir requires a directory path")?;
+                let _ = as_str(v, "cache-dir")?;
                 cache_dir = Some(PathBuf::from(v));
             }
             other => {
@@ -149,29 +198,29 @@ fn run_clip_index(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     )?;
     let copy_probe = probe_stream_copy_support(&source, &loaded.index, &cancel)?;
     let idx = &loaded.index;
-    print_json(serde_json::json!({
-        "source": source_path,
-        "stream_index": idx.stream_index,
-        "audio_stream_index": idx.audio_stream_index,
-        "width": idx.width,
-        "height": idx.height,
-        "time_base": idx.time_base,
-        "frame_rate": idx.frame_rate,
-        "keyframe_count": idx.keyframe_count(),
-        "total_video_packets": idx.total_video_packets,
-        "first_pts": idx.first_pts,
-        "last_pts": idx.last_pts,
-        "end_pts": idx.end_pts,
-        "duration_ms": idx.duration_ms(),
-        "fastpath_container": idx.used_fastpath(),
-        "cache_hit": loaded.cache_hit,
-        "cache_path": loaded.cache_path,
-        "cache_bytes": loaded.cache_bytes,
-        "cache_warning": loaded.cache_warning,
-        "elapsed_ms": loaded.elapsed_ms,
-        "stream_copy_supported": copy_probe.is_ok(),
-        "stream_copy_reason": copy_probe.err(),
-    }))
+    print_json(ClipIndexOutput {
+        source: source_path,
+        stream_index: idx.stream_index,
+        audio_stream_index: idx.audio_stream_index,
+        width: idx.width,
+        height: idx.height,
+        time_base: idx.time_base,
+        frame_rate: idx.frame_rate,
+        keyframe_count: idx.keyframe_count(),
+        total_video_packets: idx.total_video_packets,
+        first_pts: idx.first_pts,
+        last_pts: idx.last_pts,
+        end_pts: idx.end_pts,
+        duration_ms: idx.duration_ms(),
+        fastpath_container: idx.used_fastpath(),
+        cache_hit: loaded.cache_hit,
+        cache_path: loaded.cache_path,
+        cache_bytes: loaded.cache_bytes,
+        cache_warning: loaded.cache_warning,
+        elapsed_ms: loaded.elapsed_ms,
+        stream_copy_supported: copy_probe.is_ok(),
+        stream_copy_reason: copy_probe.err(),
+    })
 }
 
 fn run_clip_seek(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
@@ -179,6 +228,7 @@ fn run_clip_seek(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
         return Err(format!("missing SOURCE or TIMESTAMP_MS\n\n{CLIP_SEEK_HELP}").into());
     }
     let source_path = Path::new(&args[0]);
+    let _ = as_str(&args[0], "source path")?;
     let timestamp_ms: u64 = as_str(&args[1], "timestamp_ms")?.parse()?;
     let mut stream: Option<u32> = None;
     let mut exact = false;
@@ -186,6 +236,10 @@ fn run_clip_seek(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     let mut i = 2;
     while i < args.len() {
         match as_str(&args[i], "flag")? {
+            "-h" | "--help" => {
+                print!("{CLIP_SEEK_HELP}");
+                return Ok(());
+            }
             "--stream" => {
                 i += 1;
                 let v = args.get(i).ok_or("--stream requires a stream index")?;
@@ -195,6 +249,7 @@ fn run_clip_seek(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
             "--cache-dir" => {
                 i += 1;
                 let v = args.get(i).ok_or("--cache-dir requires a directory path")?;
+                let _ = as_str(v, "cache-dir")?;
                 cache_dir = Some(PathBuf::from(v));
             }
             other => {
@@ -228,25 +283,29 @@ fn run_clip_seek(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     let seek_elapsed_ms = seek_start.elapsed().as_secs_f64() * 1000.0;
     source.check_current(&cancel)?;
 
-    print_json(serde_json::json!({
-        "source": source_path,
-        "requested_ms": timestamp_ms,
-        "target_pts": target_pts,
-        "decoded_pts": frame.pts,
-        "decoded_ms": frame.ms,
-        "exact": exact,
-        "keyframe_aligned": frame.keyframe_aligned,
-        "width": frame.width,
-        "height": frame.height,
-        "rgba_bytes": frame.rgba.len(),
-        "rgba_sha256": format!("{:x}", Sha256::digest(&frame.rgba)),
-        "index_cache_hit": loaded.cache_hit,
-        "seek_elapsed_ms": seek_elapsed_ms,
-    }))
+    print_json(ClipSeekOutput {
+        source: source_path,
+        requested_ms: timestamp_ms,
+        target_pts,
+        decoded_pts: frame.pts,
+        decoded_ms: frame.ms,
+        exact,
+        keyframe_aligned: frame.keyframe_aligned,
+        width: frame.width,
+        height: frame.height,
+        rgba_bytes: frame.rgba.len(),
+        rgba_sha256: format!("{:x}", Sha256::digest(&frame.rgba)),
+        index_cache_hit: loaded.cache_hit,
+        seek_elapsed_ms,
+    })
 }
 
 fn run_clip_marks(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
     let sub = as_str(&args[0], "clip-marks subcommand")?;
+    if args.get(1).is_some_and(is_help_token) {
+        print!("{CLIP_MARKS_HELP}");
+        return Ok(());
+    }
     match sub {
         "list" => {
             if args.len() < 2 || args.len() > 3 {
@@ -296,6 +355,10 @@ fn run_clip_marks(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> {
             let mut i = 8;
             while i < args.len() {
                 match as_str(&args[i], "flag")? {
+                    "-h" | "--help" => {
+                        print!("{CLIP_MARKS_HELP}");
+                        return Ok(());
+                    }
                     "--mode" => {
                         i += 1;
                         let v = args.get(i).ok_or("--mode requires auto|copy|accurate")?;
@@ -435,6 +498,10 @@ fn run_clip_export(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> 
     let mut i = 2;
     while i < args.len() {
         match as_str(&args[i], "flag")? {
+            "-h" | "--help" => {
+                print!("{CLIP_EXPORT_HELP}");
+                return Ok(());
+            }
             "--source" => {
                 i += 1;
                 let v = args.get(i).ok_or("--source requires a recording path")?;
@@ -466,6 +533,12 @@ fn run_clip_export(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> 
             }
         }
         i += 1;
+    }
+    if markers_only && write_kdenlive {
+        return Err("--markers-only cannot be combined with --kdenlive".into());
+    }
+    if markers_only && (mode_override.is_some() || jobs > 0) {
+        return Err("--markers-only cannot be combined with --mode or --jobs".into());
     }
 
     let project = load(project_path)?;
@@ -518,19 +591,55 @@ fn run_clip_export(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> 
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?,
         )
     };
-    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
     let sig_cancel = cancel.clone();
     let signals = std::thread::Builder::new()
         .name("editbay-clip-export-signals".into())
         .spawn(move || {
             runtime.block_on(async move {
-                tokio::select! {
-                    _ = interrupt.recv() => { sig_cancel.cancel(); },
-                    _ = terminate.recv() => { sig_cancel.cancel(); },
-                    _ = stopped => {},
+                let mut signalled = false;
+                loop {
+                    tokio::select! {
+                        _ = interrupt.recv() => {
+                            if signalled {
+                                std::process::exit(130);
+                            }
+                            signalled = true;
+                            sig_cancel.cancel();
+                        }
+                        _ = terminate.recv() => {
+                            if signalled {
+                                std::process::exit(143);
+                            }
+                            signalled = true;
+                            sig_cancel.cancel();
+                        }
+                        _ = &mut stopped => {
+                            break;
+                        }
+                    }
                 }
             });
         })?;
+
+    struct SignalGuard {
+        stop: Option<tokio::sync::oneshot::Sender<()>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+    impl Drop for SignalGuard {
+        fn drop(&mut self) {
+            if let Some(tx) = self.stop.take() {
+                let _ = tx.send(());
+            }
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let _signal_guard = SignalGuard {
+        stop: Some(stop),
+        handle: Some(signals),
+    };
 
     let result = (|| -> Result<_, Box<dyn std::error::Error>> {
         let source = ClipSource::open(&source_path, &cancel)?;
@@ -542,7 +651,7 @@ fn run_clip_export(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> 
             &cancel,
             None,
         )?;
-        let mut last_log = Instant::now() - Duration::from_secs(1);
+        let mut last_log: Option<Instant> = None;
         let receipt = export_clip_bundle(
             &source,
             &loaded.index,
@@ -561,7 +670,8 @@ fn run_clip_export(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> 
                     ev.status,
                     ClipExportStatus::Done | ClipExportStatus::Cancelled | ClipExportStatus::Failed
                 );
-                if is_terminal || last_log.elapsed() >= Duration::from_millis(250) {
+                if is_terminal || last_log.is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+                {
                     let mode_label = match ev.actual_mode {
                         Some(ClipCutMode::StreamCopy) => " [copy]",
                         Some(ClipCutMode::FrameAccurate) => " [re-encode]",
@@ -576,14 +686,12 @@ fn run_clip_export(args: &[OsString]) -> Result<(), Box<dyn std::error::Error>> 
                         mode_label,
                         ev.output_filename
                     );
-                    last_log = Instant::now();
+                    last_log = Some(Instant::now());
                 }
             },
         )?;
         Ok(receipt)
     })();
 
-    let _ = stop.send(());
-    let _ = signals.join();
     print_json(result?)
 }

@@ -51,6 +51,16 @@ impl ClipMark {
         if self.id.is_nil() {
             return Err(Error::Invalid("clip mark identity must be nonempty".into()));
         }
+        if let Some(source_id) = self.source_id {
+            if source_id.is_nil() {
+                return Err(Error::Invalid("clip mark source_id must not be nil".into()));
+            }
+            if source_id == self.id {
+                return Err(Error::Invalid(
+                    "clip mark source_id must not equal mark id".into(),
+                ));
+            }
+        }
         validate_mark_name(&self.name)?;
         validate_mark_notes(&self.notes)?;
         validate_source_path(&self.source_path)?;
@@ -81,14 +91,21 @@ impl ClipMark {
     pub fn validate(&self, project: &Project) -> Result<()> {
         self.validate_fields()?;
         if let Some(source_id) = self.source_id {
-            if source_id.is_nil() {
-                return Err(Error::Invalid("clip mark source_id must not be nil".into()));
-            }
             let source = project
                 .sources
                 .iter()
                 .find(|source| source.id == source_id)
                 .ok_or_else(|| Error::Invalid("clip mark source_id is absent".into()))?;
+            let asset = project
+                .assets
+                .iter()
+                .find(|asset| asset.id == source.asset)
+                .ok_or_else(|| Error::Invalid("clip mark source asset is absent".into()))?;
+            if self.source_path != asset.path {
+                return Err(Error::Invalid(
+                    "clip mark source_path must match referenced source asset path".into(),
+                ));
+            }
             let stream = source
                 .streams
                 .iter()
@@ -126,7 +143,7 @@ fn validate_mark_name(name: &str) -> Result<()> {
     }
     if name
         .chars()
-        .any(|ch| ch < '\x20' || ch == '\x7F' || is_forbidden_unicode(ch))
+        .any(|ch| ch.is_control() || is_forbidden_unicode(ch))
     {
         return Err(Error::Invalid(
             "clip mark name cannot contain control or noncharacter code points".into(),
@@ -141,9 +158,10 @@ fn validate_mark_notes(notes: &str) -> Result<()> {
             "clip mark notes exceed {MAX_CLIP_MARK_NOTES_CHARS} characters"
         )));
     }
-    if notes.chars().any(|ch| {
-        (ch < '\x20' && ch != '\n' && ch != '\t') || ch == '\x7F' || is_forbidden_unicode(ch)
-    }) {
+    if notes
+        .chars()
+        .any(|ch| (ch.is_control() && !matches!(ch, '\n' | '\t')) || is_forbidden_unicode(ch))
+    {
         return Err(Error::Invalid(
             "clip mark notes cannot contain NUL or XML-illegal control characters".into(),
         ));
@@ -162,10 +180,15 @@ fn validate_source_path(path: &Path) -> Result<()> {
     }
     if text
         .chars()
-        .any(|ch| ch < '\x20' || ch == '\x7F' || is_forbidden_unicode(ch))
+        .any(|ch| ch.is_control() || is_forbidden_unicode(ch))
     {
         return Err(Error::Invalid(
             "clip mark source_path cannot contain control characters".into(),
+        ));
+    }
+    if path.starts_with(crate::storage::ARCHIVE_MEDIA) {
+        return Err(Error::Invalid(
+            "clip mark source_path cannot use reserved relative .editbay-media prefix".into(),
         ));
     }
     Ok(())

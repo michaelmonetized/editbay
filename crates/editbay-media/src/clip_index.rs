@@ -332,6 +332,9 @@ impl SeekIndex {
 
     /// Total duration in milliseconds relative to `first_pts` using checked `i128` rational math.
     pub fn duration_ms(&self) -> u64 {
+        if self.time_base.denominator == 0 {
+            return 0;
+        }
         let span = i128::from(self.end_pts) - i128::from(self.first_pts);
         if span <= 0 {
             return 0;
@@ -341,6 +344,67 @@ impl SeekIndex {
             .saturating_mul(1_000)
             / i128::from(self.time_base.denominator);
         u64::try_from(ms.max(0)).unwrap_or(u64::MAX)
+    }
+
+    /// Validate all structural, rational, and ordering invariants (used on untrusted IPC/cache inputs).
+    pub fn validate(&self) -> Result<()> {
+        self.time_base.validate().map_err(Error::Document)?;
+        if self.frame_rate.numerator == 0 || self.frame_rate.denominator == 0 {
+            return Err(Error::Invalid(
+                "seek index frame_rate must be non-zero".into(),
+            ));
+        }
+        if self.width == 0
+            || self.height == 0
+            || self.width > 8192
+            || self.height > 8192
+            || u64::from(self.width).saturating_mul(u64::from(self.height)) > 67_108_864
+        {
+            return Err(Error::Invalid(
+                "seek index dimensions are out of bounds".into(),
+            ));
+        }
+        if self.first_pts == i64::MIN || self.end_pts == i64::MIN || self.first_pts >= self.end_pts
+        {
+            return Err(Error::Invalid(
+                "seek index timestamp range is invalid".into(),
+            ));
+        }
+        let k = self.pts.len();
+        if k == 0
+            || k > DEFAULT_MAX_KEYFRAMES as usize
+            || self.dts.len() != k
+            || self.pos.len() != k
+            || self.frame_index.len() != k
+            || self.open_gop.len() != k
+        {
+            return Err(Error::Invalid(
+                "seek index keyframe table lengths are invalid".into(),
+            ));
+        }
+        for i in 0..k {
+            if self.pts[i] == i64::MIN {
+                return Err(Error::Invalid("seek index contains sentinel PTS".into()));
+            }
+            if i > 0 && self.pts[i] < self.pts[i - 1] {
+                return Err(Error::Invalid("seek index keyframes are not sorted".into()));
+            }
+            if self.open_gop[i] > 1 {
+                return Err(Error::Invalid("seek index open_gop flag is invalid".into()));
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the indexed DTS for keyframe `idx`, or `i64::MIN` (`AV_NOPTS_VALUE`) if absent.
+    pub fn keyframe_dts(&self, idx: usize) -> i64 {
+        self.dts.get(idx).copied().unwrap_or(i64::MIN)
+    }
+
+    /// Return `(keyframe_index, keyframe_pts)` for the greatest keyframe strictly before `pts`.
+    pub fn prev_keyframe_with_index(&self, pts: i64) -> Option<(usize, i64)> {
+        let pos = self.pts.partition_point(|&kf| kf < pts);
+        pos.checked_sub(1).map(|idx| (idx, self.pts[idx]))
     }
 
     /// Convert a millisecond offset relative to `first_pts` into stream ticks (clamped to `[first_pts, end_pts]`).
@@ -854,6 +918,7 @@ pub fn open_or_build_seek_index(
         }
     }
 
+    cancel.check()?;
     Ok(SeekIndexLoad {
         index,
         cache_hit: false,
@@ -986,10 +1051,11 @@ impl ClipScrubber {
 
     /// Decode the nearest preceding keyframe for instant interactive scrubbing.
     pub fn scrub_keyframe(&mut self, target_pts: i64, serial: u64) -> Result<ScrubFrame> {
-        let (_, kf_pts) = self
+        let (kf_idx, kf_pts) = self
             .index
             .nearest_keyframe_at_or_before(target_pts)
             .ok_or_else(|| Error::Invalid("seek index has no keyframes".into()))?;
+        let kf_dts = self.index.keyframe_dts(kf_idx);
         if let Some(cached) = self.lru_get(kf_pts) {
             self.last_pts = Some(kf_pts);
             return Ok(ScrubFrame {
@@ -1006,6 +1072,7 @@ impl ClipScrubber {
             false,
             target_pts,
             kf_pts,
+            kf_dts,
             self.index.nominal_frame_ticks(),
             Some(&self.preemption),
             serial,
@@ -1038,14 +1105,16 @@ impl ClipScrubber {
                 rgba: cached,
             });
         }
-        let (_, kf_pts) = self
+        let (kf_idx, kf_pts) = self
             .index
             .nearest_keyframe_at_or_before(target_pts)
             .ok_or_else(|| Error::Invalid("seek index has no keyframes".into()))?;
+        let kf_dts = self.index.keyframe_dts(kf_idx);
         let decoded_pts = self.native.decode(
             true,
             target_pts,
             kf_pts,
+            kf_dts,
             self.index.nominal_frame_ticks(),
             Some(&self.preemption),
             serial,
@@ -1066,40 +1135,45 @@ impl ClipScrubber {
 
     /// Step forward by one presentation frame (VFR-safe; zero re-seek when warm).
     pub fn step_next(&mut self, current_pts: i64, serial: u64) -> Result<ScrubFrame> {
-        let decoded_pts =
-            match self
-                .native
-                .step_next(Some(&self.preemption), serial, &mut self.buffer)
-            {
-                Ok(pts) => pts,
-                Err(Error::Preempted) => return Err(Error::Preempted),
-                Err(Error::Cancelled) => return Err(Error::Cancelled),
-                Err(_) => {
-                    // Re-sync warm state at current_pts first, then step 1 frame.
-                    let (_, kf_pts) = self
-                        .index
-                        .nearest_keyframe_at_or_before(current_pts)
-                        .ok_or_else(|| Error::Invalid("seek index has no keyframes".into()))?;
-                    let _ = self.native.decode(
-                        true,
-                        current_pts,
-                        kf_pts,
-                        self.index.nominal_frame_ticks(),
-                        Some(&self.preemption),
-                        serial,
-                        &mut self.buffer,
-                    )?;
-                    match self
-                        .native
-                        .step_next(Some(&self.preemption), serial, &mut self.buffer)
-                    {
-                        Ok(pts) => pts,
-                        Err(Error::Preempted) => return Err(Error::Preempted),
-                        Err(Error::Cancelled) => return Err(Error::Cancelled),
-                        Err(_) => current_pts,
-                    }
+        let decoded_pts = match self.native.step_next(
+            current_pts,
+            Some(&self.preemption),
+            serial,
+            &mut self.buffer,
+        ) {
+            Ok(pts) => pts,
+            Err(Error::Preempted) => return Err(Error::Preempted),
+            Err(Error::Cancelled) => return Err(Error::Cancelled),
+            Err(_) => {
+                // Re-sync warm state at current_pts first, then step 1 frame.
+                let (kf_idx, kf_pts) = self
+                    .index
+                    .nearest_keyframe_at_or_before(current_pts)
+                    .ok_or_else(|| Error::Invalid("seek index has no keyframes".into()))?;
+                let kf_dts = self.index.keyframe_dts(kf_idx);
+                let synced_pts = self.native.decode(
+                    true,
+                    current_pts,
+                    kf_pts,
+                    kf_dts,
+                    self.index.nominal_frame_ticks(),
+                    Some(&self.preemption),
+                    serial,
+                    &mut self.buffer,
+                )?;
+                match self.native.step_next(
+                    synced_pts,
+                    Some(&self.preemption),
+                    serial,
+                    &mut self.buffer,
+                ) {
+                    Ok(pts) => pts,
+                    Err(Error::Preempted) => return Err(Error::Preempted),
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
+                    Err(_) => synced_pts,
                 }
-            };
+            }
+        };
         let prev_link = (decoded_pts > current_pts).then_some(current_pts);
         self.lru_insert_current(decoded_pts, prev_link);
         self.last_pts = Some(decoded_pts);
@@ -1130,14 +1204,16 @@ impl ClipScrubber {
                 rgba: cached,
             });
         }
-        let prev_kf = self
+        let (prev_kf_idx, prev_kf) = self
             .index
-            .prev_keyframe(current_pts)
-            .or_else(|| self.index.pts.first().copied())
+            .prev_keyframe_with_index(current_pts)
+            .or_else(|| self.index.pts.first().copied().map(|p| (0, p)))
             .ok_or_else(|| Error::Invalid("seek index has no keyframes".into()))?;
+        let prev_kf_dts = self.index.keyframe_dts(prev_kf_idx);
         let decoded_pts = self.native.step_prev(
             current_pts,
             prev_kf,
+            prev_kf_dts,
             Some(&self.preemption),
             serial,
             &mut self.buffer,

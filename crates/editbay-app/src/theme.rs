@@ -28,6 +28,8 @@ pub struct Palette {
     pub warning: Color32,
     pub success: Color32,
     pub progress_fill: Color32,
+    pub active_fill: Color32,
+    pub selected_fill: Color32,
     pub dark: bool,
 }
 
@@ -56,6 +58,23 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
     let lb = relative_luminance(b);
     let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
     (hi + 0.05) / (lo + 0.05)
+}
+
+/// Ensure a derived UI surface stays on the legible side of the WCAG 2.1
+/// crossover so `ensure_contrast` can always meet `>= 4.5:1` across all surfaces.
+fn keep_surface_legible(surface: Color32, dark: bool) -> Color32 {
+    let text_extreme = if dark { Color32::WHITE } else { Color32::BLACK };
+    if contrast_ratio(text_extreme, surface) >= 4.55 {
+        return surface;
+    }
+    let surface_extreme = if dark { Color32::BLACK } else { Color32::WHITE };
+    for step in 1..=64 {
+        let candidate = mix(surface, surface_extreme, step as f32 / 64.0);
+        if contrast_ratio(text_extreme, candidate) >= 4.55 {
+            return candidate;
+        }
+    }
+    surface_extreme
 }
 
 /// Adjust `fg` toward white (on dark surfaces) or black (on light surfaces) until
@@ -117,37 +136,62 @@ impl Palette {
         let get = |keys: &[&str]| keys.iter().find_map(|key| colors.get(key).copied());
         let background = get(&["background", "base", "bg"])?;
         let raw_foreground = get(&["foreground", "text", "fg"])?;
-        let dark = relative_luminance(background) < 0.25;
+        let dark = contrast_ratio(Color32::WHITE, background)
+            >= contrast_ratio(Color32::BLACK, background);
         let toward = if dark { Color32::WHITE } else { Color32::BLACK };
-        let panel = mix(
-            background,
-            get(&["dark_background", "mantle", "surface0"])
-                .unwrap_or(mix(background, toward, 0.04)),
-            0.45,
-        );
-        let widget = mix(
-            background,
-            get(&["lighter_background", "surface1"]).unwrap_or(mix(
+        let panel = keep_surface_legible(
+            mix(
                 background,
-                toward,
-                if dark { 0.10 } else { 0.08 },
-            )),
-            0.55,
+                get(&["dark_background", "mantle", "surface0"])
+                    .unwrap_or(mix(background, toward, 0.04)),
+                0.45,
+            ),
+            dark,
         );
-        let hover = mix(widget, toward, 0.08);
+        let widget = keep_surface_legible(
+            mix(
+                background,
+                get(&["lighter_background", "surface1"]).unwrap_or(mix(
+                    background,
+                    toward,
+                    if dark { 0.10 } else { 0.08 },
+                )),
+                0.55,
+            ),
+            dark,
+        );
+        let hover = keep_surface_legible(mix(widget, toward, 0.08), dark);
         let extreme = get(&["darker_background", "crust"]).unwrap_or(mix(
             background,
             if dark { Color32::BLACK } else { Color32::WHITE },
             if dark { 0.25 } else { 0.12 },
         ));
-        let canvas = mix(background, extreme, 0.6);
+        let canvas = keep_surface_legible(mix(background, extreme, 0.6), dark);
 
-        let text_surfaces = [background, panel, widget, hover];
+        let base_surfaces = [background, panel, widget, hover, canvas];
+        let raw_accent = get(&["accent", "blue", "color4"]).unwrap_or(raw_foreground);
+        let accent_seed = ensure_contrast(raw_accent, &base_surfaces, 4.5, dark);
+        let active_fill = keep_surface_legible(mix(widget, accent_seed, 0.16), dark);
+        let selected_fill = keep_surface_legible(mix(widget, accent_seed, 0.20), dark);
+
+        let text_surfaces = [
+            background,
+            panel,
+            widget,
+            hover,
+            canvas,
+            active_fill,
+            selected_fill,
+        ];
         let foreground = ensure_contrast(raw_foreground, &text_surfaces, 4.5, dark);
         let muted = ensure_contrast(mix(foreground, background, 0.34), &text_surfaces, 4.5, dark);
-        let border = ensure_contrast(mix(panel, foreground, 0.32), &[panel, widget], 3.0, dark);
+        let border = ensure_contrast(
+            mix(panel, foreground, 0.32),
+            &[panel, widget, canvas],
+            3.0,
+            dark,
+        );
 
-        let raw_accent = get(&["accent", "blue", "color4"]).unwrap_or(foreground);
         let accent = ensure_contrast(raw_accent, &text_surfaces, 4.5, dark);
 
         let raw_error = get(&["red", "color1"]).unwrap_or(if dark {
@@ -171,7 +215,7 @@ impl Palette {
         });
         let success = ensure_contrast(raw_success, &text_surfaces, 4.5, dark);
 
-        let progress_fill = ensure_contrast(raw_accent, &[canvas, panel], 3.0, dark);
+        let progress_fill = ensure_contrast(raw_accent, &[canvas, panel, widget], 3.0, dark);
 
         Some(Self {
             background,
@@ -187,16 +231,18 @@ impl Palette {
             warning,
             success,
             progress_fill,
+            active_fill,
+            selected_fill,
             dark,
         })
     }
 
     pub fn active_fill(self) -> Color32 {
-        mix(self.widget, self.accent, 0.24)
+        self.active_fill
     }
 
     pub fn selected_fill(self) -> Color32 {
-        mix(self.widget, self.accent, 0.28)
+        self.selected_fill
     }
 
     /// Apply the native hierarchy shared with Omadesign.
@@ -433,6 +479,9 @@ mod tests {
             ("panel", p.panel),
             ("widget", p.widget),
             ("hover", p.hover),
+            ("canvas", p.canvas),
+            ("active_fill", p.active_fill()),
+            ("selected_fill", p.selected_fill()),
         ] {
             for (fg_name, fg) in [
                 ("foreground", p.foreground),
@@ -475,5 +524,11 @@ mod tests {
         .unwrap();
         assert!(dark_low.dark);
         assert_wcag("dark_low_contrast", dark_low);
+
+        // Mid-luminance theme near WCAG crossover (L ~ 0.20) must choose light polarity
+        let mid_light =
+            Palette::parse("background='#7c7c7c'\nforeground='#111111'\naccent='#204080'").unwrap();
+        assert!(!mid_light.dark);
+        assert_wcag("mid_light", mid_light);
     }
 }

@@ -65,7 +65,11 @@ fn main() -> eframe::Result {
     let root = std::env::var_os("EDITBAY_CATALOG_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| home.clone());
-    let paths: Vec<_> = std::env::args_os().skip(1).map(PathBuf::from).collect();
+    let mut raw_args = std::env::args_os().skip(1).peekable();
+    if raw_args.peek().is_some_and(|arg| arg == "--") {
+        raw_args.next();
+    }
+    let paths: Vec<_> = raw_args.map(PathBuf::from).collect();
     eframe::run_native(
         "EditBay",
         eframe::NativeOptions {

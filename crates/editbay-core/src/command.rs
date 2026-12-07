@@ -142,7 +142,19 @@ impl DocumentCommand {
                 project.sequences.insert(0, sequence);
             }
             Self::RemoveSequence { id } => remove(&mut project.sequences, *id)?,
-            Self::SetAsset { asset } => set(&mut project.assets, asset.clone()),
+            Self::SetAsset { asset } => {
+                set(&mut project.assets, asset.clone());
+                for mark in &mut project.clip_marks {
+                    if let Some(source_id) = mark.source_id
+                        && project
+                            .sources
+                            .iter()
+                            .any(|source| source.id == source_id && source.asset == asset.id)
+                    {
+                        mark.source_path = asset.path.clone();
+                    }
+                }
+            }
             Self::RemoveAsset { id } => remove(&mut project.assets, *id)?,
             Self::SetSource { source } => set(&mut project.sources, source.clone()),
             Self::RemoveSource { id } => remove(&mut project.sources, *id)?,

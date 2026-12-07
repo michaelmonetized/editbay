@@ -31,10 +31,12 @@
 #define EB_OUT_IO_BUF (256 * 1024)
 #define EB_MAX_EXTRADATA_BYTES (1024 * 1024)
 #define EB_MAX_COPY_PACKETS 5000000ULL
-#define EB_PRE_IDR_AUDIO_CAP 64
+#define EB_PRE_IDR_AUDIO_CAP 512
+#define EB_MAX_NODTS_QUEUE 16
 #define EB_MAX_PIXELS 67108864LL
 #define EB_MAX_DIM 8192
 #define EB_MAX_FIFO_SAMPLES (48000 * 10)
+#define EB_MAX_CLIP_SAMPLES_48K (48000LL * 3600LL * 24LL)
 #define EB_MAX_AUDIO_CHANNELS 64
 #define EB_MAX_AUDIO_RATE 768000
 
@@ -159,7 +161,7 @@ static int64_t eb_out_seek(void *opaque, int64_t offset, int whence) {
     } else {
         return AVERROR(EINVAL);
     }
-    if ((offset > 0 && base > INT64_MAX - offset) || (offset < 0 && base < -offset)) {
+    if ((offset > 0 && base > INT64_MAX - offset) || (offset < 0 && offset < -base)) {
         return AVERROR(EINVAL);
     }
     int64_t next = base + offset;
@@ -210,7 +212,7 @@ static int64_t eb_out_reader_seek(void *opaque, int64_t offset, int whence) {
     } else {
         return AVERROR(EINVAL);
     }
-    if ((offset > 0 && base > INT64_MAX - offset) || (offset < 0 && base < -offset)) {
+    if ((offset > 0 && base > INT64_MAX - offset) || (offset < 0 && offset < -base)) {
         return AVERROR(EINVAL);
     }
     int64_t next = base + offset;
@@ -269,6 +271,10 @@ static int eb_out_io_close2(AVFormatContext *s, AVIOContext *pb) {
     return 0;
 }
 
+static int eb_cancel_interrupted(void *opaque) {
+    return eb_cancelled((EBCancel *)opaque);
+}
+
 static int eb_output_open(EBOutput *o, int output_fd, EBCancel *cancel, AVFormatContext **out_fmt) {
     memset(o, 0, sizeof(*o));
     o->fd = -1;
@@ -316,7 +322,7 @@ static int eb_output_open(EBOutput *o, int output_fd, EBCancel *cancel, AVFormat
     fmt->opaque = o;
     fmt->io_open = eb_out_io_open;
     fmt->io_close2 = eb_out_io_close2;
-    fmt->interrupt_callback.callback = eb_input_interrupted;
+    fmt->interrupt_callback.callback = eb_cancel_interrupted;
     fmt->interrupt_callback.opaque = cancel;
     *out_fmt = fmt;
     return 0;
@@ -343,6 +349,13 @@ static int checked_sub_i64(int64_t a, int64_t b, int64_t *out) {
     __int128 diff = (__int128)a - (__int128)b;
     if (diff < (__int128)INT64_MIN || diff > (__int128)INT64_MAX) return -1;
     *out = (int64_t)diff;
+    return 0;
+}
+
+static int checked_add_i64(int64_t a, int64_t b, int64_t *out) {
+    __int128 sum = (__int128)a + (__int128)b;
+    if (sum < (__int128)INT64_MIN || sum > (__int128)INT64_MAX) return -1;
+    *out = (int64_t)sum;
     return 0;
 }
 
@@ -403,12 +416,13 @@ EBClipExtractor *eb_clip_extractor_open(
 
     EBInputOptions opts = {
         .avio_buffer_bytes = 1024 * 1024,
-        .max_index_size = 0,
+        .max_index_size = 128u * 1024u * 1024u,
         .fadvise_sequential = 0,
         .fadvise_dontneed_on_close = 1,
     };
     int ret = eb_input_open_opts(&ex->input, input_fd, label, cancel, &opts);
     if (ret < 0) {
+        eb_input_close(&ex->input);
         free(ex);
         if (error_out) *error_out = ret;
         return NULL;
@@ -576,9 +590,44 @@ static int write_audio_copy_pkt(
     return ret;
 }
 
+static int emit_copy_video_pkt(
+    AVFormatContext *out_fmt, AVStream *in_v, AVStream *out_v,
+    AVPacket *pkt, int64_t origin_pts, int64_t nom_out_dur,
+    int64_t *last_v_dts, int64_t *max_v_end_pts, uint64_t *video_frames,
+    EBOutput *output) {
+    int64_t rel_pts = 0, rel_dts = 0;
+    if (checked_sub_i64(pkt->pts, origin_pts, &rel_pts) < 0 ||
+        checked_sub_i64(pkt->dts, origin_pts, &rel_dts) < 0) {
+        return AVERROR(EINVAL);
+    }
+    pkt->pts = rel_pts;
+    pkt->dts = rel_dts;
+    av_packet_rescale_ts(pkt, in_v->time_base, out_v->time_base);
+    if (*last_v_dts != AV_NOPTS_VALUE && pkt->dts <= *last_v_dts) {
+        if (*last_v_dts == INT64_MAX) return AVERROR(EINVAL);
+        pkt->dts = *last_v_dts + 1;
+        if (pkt->pts < pkt->dts) pkt->pts = pkt->dts;
+    }
+    *last_v_dts = pkt->dts;
+    int64_t pkt_dur = (pkt->duration > 0) ? pkt->duration : nom_out_dur;
+    int64_t pkt_end = 0;
+    if (checked_add_i64(pkt->pts, pkt_dur, &pkt_end) == 0 && pkt_end > *max_v_end_pts) {
+        *max_v_end_pts = pkt_end;
+    }
+    pkt->stream_index = out_v->index;
+    pkt->pos = -1;
+    int ret = av_interleaved_write_frame(out_fmt, pkt);
+    if (ret < 0) {
+        if (output->last_errno != 0) ret = map_output_errno(output->last_errno);
+        return ret;
+    }
+    (*video_frames)++;
+    return 0;
+}
+
 int eb_clip_extract_copy(
     EBClipExtractor *ex, int output_fd,
-    int64_t target_kf_pts, int64_t end_tick, int64_t nominal_frame_ticks,
+    int64_t target_kf_pts, int64_t target_kf_dts, int64_t end_tick, int64_t nominal_frame_ticks,
     int32_t fps_num, int32_t fps_den,
     EBCancel *cancel, _Atomic uint64_t *progress_packets,
     EBClipExtractResult *out) {
@@ -600,6 +649,8 @@ int eb_clip_extract_copy(
     AVPacket *pkt = NULL;
     AVPacket *pre_audio[EB_PRE_IDR_AUDIO_CAP] = {0};
     int pre_audio_count = 0;
+    AVPacket *nodts_q[EB_MAX_NODTS_QUEUE] = {0};
+    int nodts_count = 0;
     int header_written = 0;
     int ret = 0;
 
@@ -615,6 +666,9 @@ int eb_clip_extract_copy(
     if (out_v->codecpar->codec_id == AV_CODEC_ID_HEVC) {
         out_v->codecpar->codec_tag =
             (in_v->codecpar->codec_tag == MKTAG('h', 'v', 'c', '1')) ? MKTAG('h', 'v', 'c', '1') : 0;
+    } else if (out_v->codecpar->codec_id == AV_CODEC_ID_H264) {
+        out_v->codecpar->codec_tag =
+            (in_v->codecpar->codec_tag == MKTAG('a', 'v', 'c', '3')) ? MKTAG('a', 'v', 'c', '3') : 0;
     } else {
         out_v->codecpar->codec_tag = 0;
     }
@@ -658,8 +712,10 @@ int eb_clip_extract_copy(
     }
     header_written = 1;
 
+    int64_t seek_ts = (target_kf_dts != AV_NOPTS_VALUE && target_kf_dts < target_kf_pts)
+        ? target_kf_dts : target_kf_pts;
     reset_input_streams(ex);
-    ret = seek_input_backward(in_fmt, ex->video_stream, target_kf_pts);
+    ret = seek_input_backward(in_fmt, ex->video_stream, seek_ts);
     if (ret < 0) {
         ex->broken = 1;
         goto cleanup;
@@ -669,9 +725,12 @@ int eb_clip_extract_copy(
     if (!pkt) { ret = AVERROR(ENOMEM); goto cleanup; }
 
     int started = 0;
+    int pre_audio_flushed = 0;
     int video_done = 0;
     int audio_done = (in_a == NULL) ? 1 : 0;
     int64_t origin_pts = AV_NOPTS_VALUE;
+    int64_t min_audio_origin = in_a
+        ? av_rescale_q(target_kf_pts, in_v->time_base, in_a->time_base) : 0;
     int64_t audio_origin = AV_NOPTS_VALUE;
     int64_t audio_end = in_a ? av_rescale_q(end_tick, in_v->time_base, in_a->time_base) : 0;
     int64_t safety_margin = av_rescale_q(5, (AVRational){1, 1}, in_v->time_base);
@@ -679,8 +738,8 @@ int eb_clip_extract_copy(
     int64_t last_v_dts = AV_NOPTS_VALUE;
     int64_t last_a_dts = AV_NOPTS_VALUE;
     int64_t max_v_end_pts = 0;
-    int64_t nom_out_dur = av_rescale_q(
-        nominal_frame_ticks > 0 ? nominal_frame_ticks : 1, in_v->time_base, out_v->time_base);
+    int64_t nom_in_dur = nominal_frame_ticks > 0 ? nominal_frame_ticks : 1;
+    int64_t nom_out_dur = av_rescale_q(nom_in_dur, in_v->time_base, out_v->time_base);
     if (nom_out_dur <= 0) nom_out_dur = 1;
 
     uint64_t seen_packets = 0;
@@ -706,7 +765,8 @@ int eb_clip_extract_copy(
 
         if (pkt->stream_index == ex->video_stream) {
             int64_t p_pts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
-            int64_t p_dts = (pkt->dts != AV_NOPTS_VALUE) ? pkt->dts : p_pts;
+            int has_real_dts = (pkt->dts != AV_NOPTS_VALUE);
+            int64_t p_dts = has_real_dts ? pkt->dts : p_pts;
             if (p_pts == AV_NOPTS_VALUE) {
                 av_packet_unref(pkt);
                 continue;
@@ -740,54 +800,101 @@ int eb_clip_extract_copy(
                     av_packet_unref(pkt);
                     continue;
                 }
-                if (p_dts >= end_tick) {
+                if (has_real_dts && p_dts >= end_tick) {
+                    /* Flush any queued AV_NOPTS_VALUE-DTS packets before marking video_done. */
+                    if (nodts_count > 0) {
+                        int64_t anchor = pkt->dts;
+                        for (int i = nodts_count - 1; i >= 0; i--) {
+                            int64_t back = (anchor >= INT64_MIN + nom_in_dur)
+                                ? (anchor - nom_in_dur) : INT64_MIN;
+                            if (back > nodts_q[i]->pts) back = nodts_q[i]->pts;
+                            nodts_q[i]->dts = back;
+                            anchor = back;
+                        }
+                        for (int i = 0; i < nodts_count; i++) {
+                            AVPacket *qp = nodts_q[i];
+                            nodts_q[i] = NULL;
+                            if (qp->dts < end_tick && qp->pts >= origin_pts) {
+                                ret = emit_copy_video_pkt(out_fmt, in_v, out_v, qp, origin_pts,
+                                    nom_out_dur, &last_v_dts, &max_v_end_pts, &video_frames, &output);
+                                av_packet_free(&qp);
+                                if (ret < 0) goto cleanup;
+                            } else {
+                                av_packet_free(&qp);
+                            }
+                        }
+                        nodts_count = 0;
+                    }
                     video_done = 1;
                     av_packet_unref(pkt);
                     continue;
                 }
-                /* Drop open-GOP RASL frames with presentation timestamp before origin_pts. */
                 if (p_pts < origin_pts) {
                     av_packet_unref(pkt);
                     continue;
                 }
             }
 
-            int64_t rel_pts = 0, rel_dts = 0;
-            if (checked_sub_i64(p_pts, origin_pts, &rel_pts) < 0 ||
-                checked_sub_i64(p_dts, origin_pts, &rel_dts) < 0) {
-                av_packet_unref(pkt);
-                ret = AVERROR(EINVAL);
-                goto cleanup;
+            /* Handle Matroska B-frame initial packets with pkt->dts == AV_NOPTS_VALUE:
+               queue up to EB_MAX_NODTS_QUEUE packets until the first real DTS arrives,
+               then backfill strictly monotonic DTS backwards from first_real_dts. */
+            if (!has_real_dts && in_v->codecpar->video_delay > 0 && nodts_count < EB_MAX_NODTS_QUEUE) {
+                AVPacket *qcopy = av_packet_alloc();
+                if (!qcopy) { av_packet_unref(pkt); ret = AVERROR(ENOMEM); goto cleanup; }
+                av_packet_move_ref(qcopy, pkt);
+                qcopy->pts = p_pts;
+                qcopy->dts = AV_NOPTS_VALUE;
+                nodts_q[nodts_count++] = qcopy;
+                continue;
             }
-            pkt->pts = rel_pts;
-            pkt->dts = rel_dts;
-            av_packet_rescale_ts(pkt, in_v->time_base, out_v->time_base);
-            if (last_v_dts != AV_NOPTS_VALUE && pkt->dts <= last_v_dts) {
-                pkt->dts = last_v_dts + 1;
-                if (pkt->pts < pkt->dts) pkt->pts = pkt->dts;
-            }
-            last_v_dts = pkt->dts;
-            int64_t pkt_dur = (pkt->duration > 0) ? pkt->duration : nom_out_dur;
-            if (pkt->pts + pkt_dur > max_v_end_pts) {
-                max_v_end_pts = pkt->pts + pkt_dur;
-            }
-            pkt->stream_index = out_v->index;
-            pkt->pos = -1;
-            ret = av_interleaved_write_frame(out_fmt, pkt);
-            av_packet_unref(pkt);
-            if (ret < 0) {
-                if (output.last_errno != 0) ret = map_output_errno(output.last_errno);
-                goto cleanup;
-            }
-            video_frames++;
 
-            /* Immediately after submitting the initial IDR, flush buffered pre-IDR audio. */
-            if (video_frames == 1 && pre_audio_count > 0 && in_a && out_a) {
+            if (nodts_count > 0) {
+                int64_t anchor = has_real_dts ? pkt->dts : p_pts;
+                for (int i = nodts_count - 1; i >= 0; i--) {
+                    int64_t back = (anchor >= INT64_MIN + nom_in_dur)
+                        ? (anchor - nom_in_dur) : INT64_MIN;
+                    if (back > nodts_q[i]->pts) back = nodts_q[i]->pts;
+                    nodts_q[i]->dts = back;
+                    anchor = back;
+                }
+                for (int i = 0; i < nodts_count; i++) {
+                    AVPacket *qp = nodts_q[i];
+                    nodts_q[i] = NULL;
+                    if (qp->dts < end_tick && qp->pts >= origin_pts) {
+                        ret = emit_copy_video_pkt(out_fmt, in_v, out_v, qp, origin_pts,
+                            nom_out_dur, &last_v_dts, &max_v_end_pts, &video_frames, &output);
+                        av_packet_free(&qp);
+                        if (ret < 0) { av_packet_unref(pkt); goto cleanup; }
+                    } else {
+                        av_packet_free(&qp);
+                    }
+                }
+                nodts_count = 0;
+            }
+
+            if (!has_real_dts && p_dts >= end_tick) {
+                video_done = 1;
+                av_packet_unref(pkt);
+                continue;
+            }
+
+            pkt->pts = p_pts;
+            pkt->dts = p_dts;
+            ret = emit_copy_video_pkt(out_fmt, in_v, out_v, pkt, origin_pts,
+                nom_out_dur, &last_v_dts, &max_v_end_pts, &video_frames, &output);
+            av_packet_unref(pkt);
+            if (ret < 0) goto cleanup;
+
+            /* Immediately after submitting the first video frame, flush buffered pre-IDR audio. */
+            if (!pre_audio_flushed && video_frames >= 1 && in_a && out_a) {
+                pre_audio_flushed = 1;
                 for (int i = 0; i < pre_audio_count; i++) {
                     AVPacket *ap = pre_audio[i];
                     pre_audio[i] = NULL;
                     int64_t ap_pts = (ap->pts != AV_NOPTS_VALUE) ? ap->pts : ap->dts;
-                    if (ap_pts != AV_NOPTS_VALUE && ap_pts >= audio_origin && ap_pts < audio_end) {
+                    if (ap_pts != AV_NOPTS_VALUE && ap_pts >= audio_end) {
+                        audio_done = 1;
+                    } else if (!audio_done && ap_pts != AV_NOPTS_VALUE && ap_pts >= audio_origin) {
                         ret = write_audio_copy_pkt(out_fmt, in_a, out_a, audio_bsf, ap,
                             audio_origin, &last_a_dts, &audio_packets);
                         if (ret < 0) {
@@ -802,6 +909,11 @@ int eb_clip_extract_copy(
             }
         } else if (in_a && out_a && pkt->stream_index == ex->audio_stream) {
             if (!started) {
+                int64_t ap_pts = (pkt->pts != AV_NOPTS_VALUE) ? pkt->pts : pkt->dts;
+                if (ap_pts == AV_NOPTS_VALUE || ap_pts < min_audio_origin || ap_pts >= audio_end) {
+                    av_packet_unref(pkt);
+                    continue;
+                }
                 AVPacket *copy = av_packet_alloc();
                 if (!copy) {
                     av_packet_unref(pkt);
@@ -843,6 +955,45 @@ int eb_clip_extract_copy(
         }
     }
 
+    /* Flush any trailing AV_NOPTS_VALUE-DTS packets on short clips hitting EOF. */
+    if (started && nodts_count > 0) {
+        int64_t cur = origin_pts;
+        for (int i = 0; i < nodts_count; i++) {
+            AVPacket *qp = nodts_q[i];
+            nodts_q[i] = NULL;
+            qp->dts = (cur <= qp->pts) ? cur : qp->pts;
+            if (cur <= INT64_MAX - nom_in_dur) cur += nom_in_dur;
+            if (qp->dts < end_tick && qp->pts >= origin_pts) {
+                ret = emit_copy_video_pkt(out_fmt, in_v, out_v, qp, origin_pts,
+                    nom_out_dur, &last_v_dts, &max_v_end_pts, &video_frames, &output);
+                av_packet_free(&qp);
+                if (ret < 0) goto cleanup;
+            } else {
+                av_packet_free(&qp);
+            }
+        }
+        nodts_count = 0;
+        if (!pre_audio_flushed && video_frames >= 1 && in_a && out_a) {
+            pre_audio_flushed = 1;
+            for (int i = 0; i < pre_audio_count; i++) {
+                AVPacket *ap = pre_audio[i];
+                pre_audio[i] = NULL;
+                int64_t ap_pts = (ap->pts != AV_NOPTS_VALUE) ? ap->pts : ap->dts;
+                if (!audio_done && ap_pts != AV_NOPTS_VALUE && ap_pts >= audio_origin && ap_pts < audio_end) {
+                    ret = write_audio_copy_pkt(out_fmt, in_a, out_a, audio_bsf, ap,
+                        audio_origin, &last_a_dts, &audio_packets);
+                    if (ret < 0) {
+                        av_packet_free(&ap);
+                        if (output.last_errno != 0) ret = map_output_errno(output.last_errno);
+                        goto cleanup;
+                    }
+                }
+                av_packet_free(&ap);
+            }
+            pre_audio_count = 0;
+        }
+    }
+
     if (video_frames == 0 || origin_pts == AV_NOPTS_VALUE) {
         ret = AVERROR_EOF;
         goto cleanup;
@@ -859,10 +1010,14 @@ int eb_clip_extract_copy(
 
     if (max_v_end_pts <= 0) max_v_end_pts = nom_out_dur;
     int64_t src_dur = av_rescale_q(max_v_end_pts, out_v->time_base, in_v->time_base);
-    if (src_dur <= 0) src_dur = nominal_frame_ticks > 0 ? nominal_frame_ticks : 1;
+    if (src_dur <= 0) src_dur = nom_in_dur;
+    int64_t actual_end = 0;
+    if (checked_add_i64(origin_pts, src_dur, &actual_end) < 0) {
+        actual_end = end_tick;
+    }
 
     out->actual_start_tick = origin_pts;
-    out->actual_end_tick = origin_pts + src_dur;
+    out->actual_end_tick = actual_end;
     out->out_duration_ticks = max_v_end_pts;
     out->video_frames = video_frames;
     out->audio_packets = audio_packets;
@@ -874,13 +1029,16 @@ int eb_clip_extract_copy(
     out->out_tb_den = out_v->time_base.den;
     out->out_fps_num = fps_num;
     out->out_fps_den = fps_den;
-    out->has_audio = (out_a != NULL) ? 1 : 0;
+    out->has_audio = (out_a != NULL && audio_packets > 0) ? 1 : 0;
     out->padded_odd_dim = 0;
     out->actual_mode = 0;
     ret = 0;
 
 cleanup:
     (void)header_written;
+    for (int i = 0; i < nodts_count; i++) {
+        av_packet_free(&nodts_q[i]);
+    }
     for (int i = 0; i < pre_audio_count; i++) {
         av_packet_free(&pre_audio[i]);
     }
@@ -945,14 +1103,24 @@ static void eb_vconv_free(EBVideoConverter *c) {
 }
 
 static int eb_vconv_convert(EBVideoConverter *c, const AVFrame *src, AVFrame *dst) {
+    if (!src || !src->data[0] || src->width < 1 || src->height < 1 ||
+        src->width > EB_MAX_DIM || src->height > EB_MAX_DIM ||
+        (int64_t)src->width * (int64_t)src->height > EB_MAX_PIXELS) {
+        return AVERROR_INVALIDDATA;
+    }
     int ret = av_frame_make_writable(dst);
     if (ret < 0) return ret;
 
     int jpeg_hint = 0;
     enum AVPixelFormat norm_fmt = normalize_pix_fmt((enum AVPixelFormat)src->format, &jpeg_hint);
-    int src_range = (src->color_range == AVCOL_RANGE_JPEG || jpeg_hint) ? 1 : 0;
+    int src_is_yuv = is_yuv_pix_fmt(norm_fmt);
+    int src_range = (jpeg_hint || src->color_range == AVCOL_RANGE_JPEG) ? 1
+        : (src->color_range == AVCOL_RANGE_MPEG) ? 0
+        : (src_is_yuv ? c->dst_range : 1);
     enum AVColorSpace src_spc =
-        (src->colorspace != AVCOL_SPC_UNSPECIFIED) ? src->colorspace : c->dst_spc;
+        (src->colorspace != AVCOL_SPC_UNSPECIFIED && src->colorspace != AVCOL_SPC_RGB)
+            ? src->colorspace
+            : c->dst_spc;
 
     uint8_t black_y = c->dst_range ? 0 : 16;
     uint8_t black_uv = 128;
@@ -996,12 +1164,10 @@ static int eb_vconv_convert(EBVideoConverter *c, const AVFrame *src, AVFrame *ds
             c->sws = sws_getContext(src->width, src->height, norm_fmt,
                 c->enc_w, c->enc_h, AV_PIX_FMT_YUV420P, SWS_BILINEAR, NULL, NULL, NULL);
             if (!c->sws) return AVERROR(ENOMEM);
-            if (is_yuv_pix_fmt(norm_fmt)) {
-                const int *inv_tbl = sws_getCoefficients(sws_cs_from_av(src_spc));
-                const int *tbl = sws_getCoefficients(sws_cs_from_av(c->dst_spc));
-                sws_setColorspaceDetails(c->sws, inv_tbl, src_range, tbl, c->dst_range,
-                    0, 1 << 16, 1 << 16);
-            }
+            const int *tbl = sws_getCoefficients(sws_cs_from_av(c->dst_spc));
+            const int *inv_tbl = src_is_yuv ? sws_getCoefficients(sws_cs_from_av(src_spc)) : tbl;
+            sws_setColorspaceDetails(c->sws, inv_tbl, src_range, tbl, c->dst_range,
+                0, 1 << 16, 1 << 16);
             c->last_fmt = norm_fmt;
             c->last_w = src->width;
             c->last_h = src->height;
@@ -1030,12 +1196,10 @@ static int eb_vconv_convert(EBVideoConverter *c, const AVFrame *src, AVFrame *ds
         c->sws = sws_getContext(src->width, src->height, norm_fmt,
             c->src_w, c->src_h, AV_PIX_FMT_YUV444P, SWS_BILINEAR, NULL, NULL, NULL);
         if (!c->sws) return AVERROR(ENOMEM);
-        if (is_yuv_pix_fmt(norm_fmt)) {
-            const int *inv_tbl = sws_getCoefficients(sws_cs_from_av(src_spc));
-            const int *tbl = sws_getCoefficients(sws_cs_from_av(c->dst_spc));
-            sws_setColorspaceDetails(c->sws, inv_tbl, src_range, tbl, c->dst_range,
-                0, 1 << 16, 1 << 16);
-        }
+        const int *tbl = sws_getCoefficients(sws_cs_from_av(c->dst_spc));
+        const int *inv_tbl = src_is_yuv ? sws_getCoefficients(sws_cs_from_av(src_spc)) : tbl;
+        sws_setColorspaceDetails(c->sws, inv_tbl, src_range, tbl, c->dst_range,
+            0, 1 << 16, 1 << 16);
         if (!c->sws_444_to_420) {
             c->sws_444_to_420 = sws_getContext(c->enc_w, c->enc_h, AV_PIX_FMT_YUV444P,
                 c->enc_w, c->enc_h, AV_PIX_FMT_YUV420P, SWS_BILINEAR, NULL, NULL, NULL);
@@ -1167,11 +1331,12 @@ static int push_silence_samples(
     AVAudioFifo *fifo, int channels, int64_t count,
     AVCodecContext *a_enc, AVFrame *a_enc_frame, AVFormatContext *out_fmt, AVStream *out_a,
     AVPacket *enc_pkt, int64_t *aac_pts, int64_t clip_dur_48k,
-    uint64_t *audio_packets, EBOutput *output) {
+    uint64_t *audio_packets, EBOutput *output, EBCancel *cancel) {
     static const float zeros[1024] = {0};
     void *ptrs[2] = { (void *)zeros, (void *)zeros };
     if (channels > 2) return AVERROR(EINVAL);
     while (count > 0) {
+        if (eb_cancelled(cancel)) return AVERROR_EXIT;
         int chunk = (count > 1024) ? 1024 : (int)count;
         if (av_audio_fifo_size(fifo) + chunk > EB_MAX_FIFO_SAMPLES) {
             int ret = pump_audio_fifo(fifo, a_enc, a_enc_frame, out_fmt, out_a, enc_pkt,
@@ -1191,24 +1356,33 @@ static int feed_resampled_samples(
     int out_channels, int64_t *next_out_sample, int *audio_done,
     AVAudioFifo *fifo, AVCodecContext *a_enc, AVFrame *a_enc_frame,
     AVFormatContext *out_fmt, AVStream *out_a, AVPacket *enc_pkt,
-    int64_t *aac_pts, uint64_t *audio_packets, EBOutput *output) {
+    int64_t *aac_pts, uint64_t *audio_packets, EBOutput *output, EBCancel *cancel) {
     if (out_nb <= 0 || *audio_done) return 0;
-    int64_t end_48k = start_48k + clip_dur_48k;
-    if (pts_48k + out_nb <= start_48k) return 0;
-    if (pts_48k >= end_48k) {
+    __int128 end_48k_128 = (__int128)start_48k + (__int128)clip_dur_48k;
+    __int128 pts_end_128 = (__int128)pts_48k + (__int128)out_nb;
+    if (pts_end_128 <= (__int128)start_48k) return 0;
+    if ((__int128)pts_48k >= end_48k_128) {
         *audio_done = 1;
         return 0;
     }
-    int64_t skip_in = (pts_48k < start_48k) ? (start_48k - pts_48k) : 0;
-    int64_t rel_start = (pts_48k + skip_in) - start_48k;
+    __int128 skip_in_128 = ((__int128)pts_48k < (__int128)start_48k)
+        ? ((__int128)start_48k - (__int128)pts_48k) : 0;
+    if (skip_in_128 >= (__int128)out_nb) return 0;
+    int64_t skip_in = (int64_t)skip_in_128;
+    __int128 rel_start_128 = ((__int128)pts_48k + (__int128)skip_in) - (__int128)start_48k;
+    if (rel_start_128 < 0) rel_start_128 = 0;
+    if (rel_start_128 > (__int128)clip_dur_48k) {
+        *audio_done = 1;
+        return 0;
+    }
+    int64_t rel_start = (int64_t)rel_start_128;
     if (rel_start > *next_out_sample) {
         int64_t gap = rel_start - *next_out_sample;
-        if (*next_out_sample + gap > clip_dur_48k) {
-            gap = clip_dur_48k - *next_out_sample;
-        }
+        int64_t rem_clip = clip_dur_48k - *next_out_sample;
+        if (gap > rem_clip) gap = rem_clip;
         if (gap > 0) {
             int ret = push_silence_samples(fifo, out_channels, gap, a_enc, a_enc_frame,
-                out_fmt, out_a, enc_pkt, aac_pts, clip_dur_48k, audio_packets, output);
+                out_fmt, out_a, enc_pkt, aac_pts, clip_dur_48k, audio_packets, output, cancel);
             if (ret < 0) return ret;
             *next_out_sample += gap;
         }
@@ -1221,8 +1395,9 @@ static int feed_resampled_samples(
     if (rel_start < *next_out_sample) {
         extra_skip = *next_out_sample - rel_start;
     }
-    int64_t total_skip = skip_in + extra_skip;
-    if (total_skip >= out_nb) return 0;
+    __int128 total_skip_128 = (__int128)skip_in + (__int128)extra_skip;
+    if (total_skip_128 >= (__int128)out_nb) return 0;
+    int64_t total_skip = (int64_t)total_skip_128;
     int64_t avail = (int64_t)out_nb - total_skip;
     int64_t rem = clip_dur_48k - *next_out_sample;
     int take = (int)(avail < rem ? avail : rem);
@@ -1248,6 +1423,172 @@ static int feed_resampled_samples(
     }
     return pump_audio_fifo(fifo, a_enc, a_enc_frame, out_fmt, out_a, enc_pkt,
         aac_pts, clip_dur_48k, 0, audio_packets, output);
+}
+
+typedef struct {
+    SwrContext *swr;
+    enum AVSampleFormat in_fmt;
+    int in_rate;
+    AVChannelLayout in_layout;
+    uint8_t **buf;
+    int buf_samples;
+    int out_channels;
+    AVChannelLayout out_layout;
+} EBAudioResampler;
+
+static void eb_aresamp_free(EBAudioResampler *r) {
+    if (r->buf) {
+        av_freep(&r->buf[0]);
+        av_freep(&r->buf);
+    }
+    r->buf_samples = 0;
+    swr_free(&r->swr);
+    av_channel_layout_uninit(&r->in_layout);
+    av_channel_layout_uninit(&r->out_layout);
+}
+
+static int eb_aresamp_ensure_buf(EBAudioResampler *r, int needed) {
+    if (needed <= 0) return 0;
+    if (needed > EB_MAX_FIFO_SAMPLES) return AVERROR_INVALIDDATA;
+    if (needed <= r->buf_samples && r->buf) return 0;
+    if (r->buf) {
+        av_freep(&r->buf[0]);
+        av_freep(&r->buf);
+        r->buf_samples = 0;
+    }
+    int ret = av_samples_alloc_array_and_samples(&r->buf, NULL, r->out_channels,
+        needed, AV_SAMPLE_FMT_FLTP, 0);
+    if (ret < 0) return ret;
+    r->buf_samples = needed;
+    return 0;
+}
+
+static int eb_aresamp_flush(
+    EBAudioResampler *r, int64_t *running_a_48k, int64_t start_48k, int64_t clip_dur_48k,
+    int64_t *next_out_sample, int *audio_done,
+    AVAudioFifo *fifo, AVCodecContext *a_enc, AVFrame *enc_a_frame,
+    AVFormatContext *out_fmt, AVStream *out_a, AVPacket *enc_pkt,
+    int64_t *aac_pts, uint64_t *audio_packets, EBOutput *output, EBCancel *cancel) {
+    if (!r->swr || *audio_done) return 0;
+    int ret = eb_aresamp_ensure_buf(r, 4096);
+    if (ret < 0) return ret;
+    for (;;) {
+        if (eb_cancelled(cancel)) return AVERROR_EXIT;
+        int out_nb = swr_convert(r->swr, r->buf, r->buf_samples, NULL, 0);
+        if (out_nb < 0) return out_nb;
+        if (out_nb == 0) break;
+        int64_t pts_here = *running_a_48k;
+        *running_a_48k += out_nb;
+        ret = feed_resampled_samples(r->buf, out_nb, pts_here, start_48k, clip_dur_48k,
+            r->out_channels, next_out_sample, audio_done, fifo, a_enc, enc_a_frame,
+            out_fmt, out_a, enc_pkt, aac_pts, audio_packets, output, cancel);
+        if (ret < 0 || *audio_done) return ret;
+    }
+    return 0;
+}
+
+static int eb_aresamp_process_frame(
+    EBAudioResampler *r, const AVFrame *dec_a_frame, AVStream *in_a,
+    int64_t *running_a_48k, int *running_a_init, int64_t discont_thresh_48k,
+    int64_t start_48k, int64_t clip_dur_48k,
+    int64_t *next_out_sample, int *audio_done,
+    AVAudioFifo *fifo, AVCodecContext *a_enc, AVFrame *enc_a_frame,
+    AVFormatContext *out_fmt, AVStream *out_a, AVPacket *enc_pkt,
+    int64_t *aac_pts, uint64_t *audio_packets, EBOutput *output, EBCancel *cancel) {
+    if (!dec_a_frame || dec_a_frame->nb_samples <= 0) return 0;
+    enum AVSampleFormat fmt = (enum AVSampleFormat)dec_a_frame->format;
+    int sr = dec_a_frame->sample_rate;
+    int nb_ch = dec_a_frame->ch_layout.nb_channels;
+    if (fmt == AV_SAMPLE_FMT_NONE || sr < 1 || sr > EB_MAX_AUDIO_RATE ||
+        nb_ch < 1 || nb_ch > EB_MAX_AUDIO_CHANNELS || !dec_a_frame->extended_data) {
+        return AVERROR_INVALIDDATA;
+    }
+    AVChannelLayout frame_layout = {0};
+    int ret = 0;
+    if (dec_a_frame->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
+        av_channel_layout_default(&frame_layout, nb_ch);
+    } else {
+        ret = av_channel_layout_copy(&frame_layout, &dec_a_frame->ch_layout);
+        if (ret < 0) return ret;
+    }
+    int need_reinit = (!r->swr || r->in_fmt != fmt || r->in_rate != sr ||
+        av_channel_layout_compare(&r->in_layout, &frame_layout) != 0);
+    if (need_reinit) {
+        if (r->swr) {
+            ret = eb_aresamp_flush(r, running_a_48k, start_48k, clip_dur_48k,
+                next_out_sample, audio_done, fifo, a_enc, enc_a_frame,
+                out_fmt, out_a, enc_pkt, aac_pts, audio_packets, output, cancel);
+            if (ret < 0 || *audio_done) {
+                av_channel_layout_uninit(&frame_layout);
+                return ret;
+            }
+            swr_free(&r->swr);
+        }
+        av_channel_layout_uninit(&r->in_layout);
+        ret = av_channel_layout_copy(&r->in_layout, &frame_layout);
+        if (ret < 0) {
+            av_channel_layout_uninit(&frame_layout);
+            return ret;
+        }
+        ret = swr_alloc_set_opts2(&r->swr,
+            &r->out_layout, AV_SAMPLE_FMT_FLTP, 48000,
+            &r->in_layout, fmt, sr, 0, NULL);
+        if (ret < 0 || !r->swr) {
+            av_channel_layout_uninit(&frame_layout);
+            return ret < 0 ? ret : AVERROR(ENOMEM);
+        }
+        ret = swr_init(r->swr);
+        if (ret < 0) {
+            swr_free(&r->swr);
+            av_channel_layout_uninit(&frame_layout);
+            return ret;
+        }
+        r->in_fmt = fmt;
+        r->in_rate = sr;
+    }
+    av_channel_layout_uninit(&frame_layout);
+
+    int64_t delay_48k = swr_get_delay(r->swr, 48000);
+    int64_t a_ts = dec_a_frame->best_effort_timestamp;
+    if (a_ts == AV_NOPTS_VALUE) a_ts = dec_a_frame->pts;
+    if (a_ts != AV_NOPTS_VALUE) {
+        int64_t derived = av_rescale_q(a_ts, in_a->time_base, (AVRational){ 1, 48000 }) - delay_48k;
+        if (!*running_a_init) {
+            *running_a_48k = derived;
+            *running_a_init = 1;
+        } else {
+            __int128 drift = (__int128)derived - (__int128)(*running_a_48k);
+            if (drift < 0) drift = -drift;
+            if (drift > (__int128)discont_thresh_48k) {
+                *running_a_48k = derived;
+            }
+        }
+    } else if (!*running_a_init) {
+        *running_a_init = 1;
+    }
+
+    int64_t delay_in = swr_get_delay(r->swr, sr);
+    int64_t in_total = 0;
+    if (checked_add_i64(delay_in, dec_a_frame->nb_samples, &in_total) < 0 || in_total < 0) {
+        return AVERROR_INVALIDDATA;
+    }
+    int64_t max_out_64 = av_rescale_rnd(in_total, 48000, sr, AV_ROUND_UP);
+    if (max_out_64 < 0 || max_out_64 > EB_MAX_FIFO_SAMPLES - 64) {
+        return AVERROR_INVALIDDATA;
+    }
+    int max_out = (int)max_out_64 + 64;
+    ret = eb_aresamp_ensure_buf(r, max_out);
+    if (ret < 0) return ret;
+
+    int out_nb = swr_convert(r->swr, r->buf, max_out,
+        (const uint8_t **)dec_a_frame->extended_data, dec_a_frame->nb_samples);
+    if (out_nb < 0) return out_nb;
+
+    int64_t frame_pts_48k = *running_a_48k;
+    *running_a_48k += out_nb;
+    return feed_resampled_samples(r->buf, out_nb, frame_pts_48k, start_48k, clip_dur_48k,
+        r->out_channels, next_out_sample, audio_done, fifo, a_enc, enc_a_frame,
+        out_fmt, out_a, enc_pkt, aac_pts, audio_packets, output, cancel);
 }
 
 int eb_clip_extract_accurate(
@@ -1281,7 +1622,7 @@ int eb_clip_extract_accurate(
     AVCodecContext *v_enc = NULL;
     AVCodecContext *a_dec = NULL;
     AVCodecContext *a_enc = NULL;
-    SwrContext *swr = NULL;
+    EBAudioResampler aresamp = { .in_fmt = AV_SAMPLE_FMT_NONE };
     AVAudioFifo *fifo = NULL;
     AVPacket *pkt = NULL;
     AVPacket *enc_pkt = NULL;
@@ -1290,8 +1631,6 @@ int eb_clip_extract_accurate(
     AVFrame *enc_v_frame = NULL;
     AVFrame *dec_a_frame = NULL;
     AVFrame *enc_a_frame = NULL;
-    uint8_t **swr_buf = NULL;
-    int swr_buf_samples = 0;
     EBVideoConverter vconv = {0};
     int ret = 0;
 
@@ -1347,11 +1686,15 @@ int eb_clip_extract_accurate(
             ? in_v->codecpar->color_trc
             : AVCOL_TRC_BT709;
 
+    AVRational sar = av_guess_sample_aspect_ratio(in_fmt, in_v, NULL);
+    if (sar.num <= 0 || sar.den <= 0) sar = in_v->codecpar->sample_aspect_ratio;
+
     v_enc->width = enc_w;
     v_enc->height = enc_h;
     v_enc->pix_fmt = AV_PIX_FMT_YUV420P;
     v_enc->time_base = enc_tb;
     v_enc->framerate = eff_fps;
+    v_enc->sample_aspect_ratio = sar;
     int gop = (int)((int64_t)fps_num * 2 / fps_den);
     if (gop < 24) gop = 24;
     if (gop > 120) gop = 120;
@@ -1379,7 +1722,7 @@ int eb_clip_extract_accurate(
     out_v->time_base = enc_tb;
     out_v->avg_frame_rate = eff_fps;
     out_v->r_frame_rate = eff_fps;
-    out_v->sample_aspect_ratio = in_v->sample_aspect_ratio;
+    out_v->sample_aspect_ratio = sar;
 
     /* Optional audio decoder + resampler + AAC encoder */
     AVStream *out_a = NULL;
@@ -1423,20 +1766,8 @@ int eb_clip_extract_accurate(
         if (ret < 0) goto cleanup;
         out_a->time_base = a_enc->time_base;
 
-        AVChannelLayout in_layout = {0};
-        if (a_dec->ch_layout.order == AV_CHANNEL_ORDER_UNSPEC) {
-            av_channel_layout_default(&in_layout, nb_ch);
-        } else {
-            ret = av_channel_layout_copy(&in_layout, &a_dec->ch_layout);
-            if (ret < 0) goto cleanup;
-        }
-        ret = swr_alloc_set_opts2(&swr,
-            &a_enc->ch_layout, AV_SAMPLE_FMT_FLTP, 48000,
-            &in_layout, a_dec->sample_fmt, a_dec->sample_rate,
-            0, NULL);
-        av_channel_layout_uninit(&in_layout);
-        if (ret < 0 || !swr) goto cleanup;
-        ret = swr_init(swr);
+        aresamp.out_channels = out_channels;
+        ret = av_channel_layout_copy(&aresamp.out_layout, &a_enc->ch_layout);
         if (ret < 0) goto cleanup;
 
         fifo = av_audio_fifo_alloc(AV_SAMPLE_FMT_FLTP, out_channels, 8192);
@@ -1514,10 +1845,24 @@ int eb_clip_extract_accurate(
         nominal_frame_ticks > 0 ? nominal_frame_ticks : 1, in_v->time_base, out_v->time_base);
     if (nom_out_dur <= 0) nom_out_dur = 1;
 
+    int64_t clip_span_ticks = 0;
+    if (checked_sub_i64(end_tick, start_tick, &clip_span_ticks) < 0 || clip_span_ticks <= 0) {
+        ret = AVERROR(EINVAL);
+        goto cleanup;
+    }
     int64_t start_48k = av_rescale_q(start_tick, in_v->time_base, (AVRational){ 1, 48000 });
     int64_t clip_dur_48k = av_rescale_q_rnd(
-        end_tick - start_tick, in_v->time_base, (AVRational){ 1, 48000 }, AV_ROUND_NEAR_INF);
+        clip_span_ticks, in_v->time_base, (AVRational){ 1, 48000 }, AV_ROUND_NEAR_INF);
     if (clip_dur_48k < 0) clip_dur_48k = 0;
+    if (clip_dur_48k > EB_MAX_CLIP_SAMPLES_48K) {
+        ret = AVERROR(EINVAL);
+        goto cleanup;
+    }
+    int64_t discont_thresh_48k = 960;
+    if (in_a) {
+        int64_t two_ticks_48k = av_rescale_q(2, in_a->time_base, (AVRational){ 1, 48000 });
+        if (two_ticks_48k > discont_thresh_48k) discont_thresh_48k = two_ticks_48k;
+    }
     int64_t next_out_sample = 0;
     int64_t aac_pts = 0;
     int64_t running_a_48k = start_48k;
@@ -1532,6 +1877,7 @@ int eb_clip_extract_accurate(
 
     while (!(video_done && audio_done)) {
         if (eb_cancelled(cancel)) { ret = AVERROR_EXIT; goto cleanup; }
+        if (seen_packets >= EB_MAX_COPY_PACKETS) { ret = AVERROR_INVALIDDATA; goto cleanup; }
         ret = av_read_frame(in_fmt, pkt);
         if (ret == AVERROR_EOF) {
             ret = 0;
@@ -1549,7 +1895,7 @@ int eb_clip_extract_accurate(
         if (pkt->stream_index == ex->video_stream) {
             int64_t p_dts = (pkt->dts != AV_NOPTS_VALUE) ? pkt->dts : pkt->pts;
             if (p_dts != AV_NOPTS_VALUE && p_dts >= hard_end) {
-                video_done = 1;
+                /* Break to flush buffered frames in v_dec instead of setting video_done = 1. */
                 av_packet_unref(pkt);
                 break;
             }
@@ -1612,7 +1958,13 @@ int eb_clip_extract_accurate(
                             av_frame_unref(dec_v_frame);
                             break;
                         }
-                        int64_t enc_pts = av_rescale_q(f_pts - start_tick, in_v->time_base, enc_tb);
+                        int64_t delta_ticks = 0;
+                        if (checked_sub_i64(f_pts, start_tick, &delta_ticks) < 0) {
+                            av_frame_unref(dec_v_frame);
+                            ret = AVERROR_INVALIDDATA;
+                            goto cleanup;
+                        }
+                        int64_t enc_pts = av_rescale_q(delta_ticks, in_v->time_base, enc_tb);
                         if (last_enc_pts >= 0 && enc_pts <= last_enc_pts) enc_pts = last_enc_pts + 1;
                         if (enc_pts < 0) enc_pts = 0;
                         last_enc_pts = enc_pts;
@@ -1628,7 +1980,13 @@ int eb_clip_extract_accurate(
                         av_frame_unref(dec_v_frame);
                         break;
                     }
-                    int64_t enc_pts = av_rescale_q(f_pts - start_tick, in_v->time_base, enc_tb);
+                    int64_t delta_ticks = 0;
+                    if (checked_sub_i64(f_pts, start_tick, &delta_ticks) < 0) {
+                        av_frame_unref(dec_v_frame);
+                        ret = AVERROR_INVALIDDATA;
+                        goto cleanup;
+                    }
+                    int64_t enc_pts = av_rescale_q(delta_ticks, in_v->time_base, enc_tb);
                     if (enc_pts <= last_enc_pts) enc_pts = last_enc_pts + 1;
                     last_enc_pts = enc_pts;
                     ret = encode_one_video_frame(&vconv, dec_v_frame, enc_v_frame, enc_pts,
@@ -1654,36 +2012,12 @@ int eb_clip_extract_accurate(
                 }
                 if (ret < 0) goto cleanup;
 
-                int64_t delay_48k = swr_get_delay(swr, 48000);
-                int64_t frame_pts_48k = running_a_48k;
-                int64_t a_ts = dec_a_frame->best_effort_timestamp;
-                if (a_ts == AV_NOPTS_VALUE) a_ts = dec_a_frame->pts;
-                if (a_ts != AV_NOPTS_VALUE) {
-                    frame_pts_48k = av_rescale_q(a_ts, in_a->time_base, (AVRational){ 1, 48000 }) - delay_48k;
-                    running_a_init = 1;
-                } else if (!running_a_init) {
-                    running_a_init = 1;
-                }
-
-                int max_out = (int)av_rescale_rnd(
-                    swr_get_delay(swr, a_dec->sample_rate) + dec_a_frame->nb_samples,
-                    48000, a_dec->sample_rate, AV_ROUND_UP) + 64;
-                if (max_out > swr_buf_samples) {
-                    if (swr_buf) { av_freep(&swr_buf[0]); av_freep(&swr_buf); }
-                    ret = av_samples_alloc_array_and_samples(&swr_buf, NULL, out_channels,
-                        max_out, AV_SAMPLE_FMT_FLTP, 0);
-                    if (ret < 0) { av_frame_unref(dec_a_frame); goto cleanup; }
-                    swr_buf_samples = max_out;
-                }
-                int out_nb = swr_convert(swr, swr_buf, max_out,
-                    (const uint8_t **)dec_a_frame->extended_data, dec_a_frame->nb_samples);
+                ret = eb_aresamp_process_frame(&aresamp, dec_a_frame, in_a,
+                    &running_a_48k, &running_a_init, discont_thresh_48k,
+                    start_48k, clip_dur_48k, &next_out_sample, &audio_done,
+                    fifo, a_enc, enc_a_frame, out_fmt, out_a, enc_pkt,
+                    &aac_pts, &audio_packets, &output, cancel);
                 av_frame_unref(dec_a_frame);
-                if (out_nb < 0) { ret = out_nb; goto cleanup; }
-                running_a_48k = frame_pts_48k + out_nb;
-
-                ret = feed_resampled_samples(swr_buf, out_nb, frame_pts_48k, start_48k, clip_dur_48k,
-                    out_channels, &next_out_sample, &audio_done, fifo, a_enc, enc_a_frame,
-                    out_fmt, out_a, enc_pkt, &aac_pts, &audio_packets, &output);
                 if (ret < 0) goto cleanup;
                 if (audio_done) break;
             }
@@ -1725,8 +2059,16 @@ int eb_clip_extract_accurate(
                 av_frame_unref(dec_v_frame);
                 break;
             }
-            int64_t enc_pts = (f_pts <= start_tick) ? 0
-                : av_rescale_q(f_pts - start_tick, in_v->time_base, enc_tb);
+            int64_t enc_pts = 0;
+            if (f_pts > start_tick) {
+                int64_t delta_ticks = 0;
+                if (checked_sub_i64(f_pts, start_tick, &delta_ticks) < 0) {
+                    av_frame_unref(dec_v_frame);
+                    ret = AVERROR_INVALIDDATA;
+                    goto cleanup;
+                }
+                enc_pts = av_rescale_q(delta_ticks, in_v->time_base, enc_tb);
+            }
             if (last_enc_pts >= 0 && enc_pts <= last_enc_pts) enc_pts = last_enc_pts + 1;
             last_enc_pts = enc_pts;
             ret = encode_one_video_frame(&vconv, dec_v_frame, enc_v_frame, enc_pts,
@@ -1753,52 +2095,39 @@ int eb_clip_extract_accurate(
         &max_v_end_pts, nom_out_dur, &output);
     if (ret < 0) goto cleanup;
 
-    /* Flush audio decoder, resampler, FIFO, and AAC encoder */
-    if (in_a && out_a && a_dec && a_enc && swr && fifo) {
+    /* Flush audio decoder, resampler, tail silence, FIFO, and AAC encoder */
+    if (in_a && out_a && a_dec && a_enc && fifo) {
         if (!audio_done) {
             avcodec_send_packet(a_dec, NULL);
             for (;;) {
+                if (eb_cancelled(cancel)) { ret = AVERROR_EXIT; goto cleanup; }
                 ret = avcodec_receive_frame(a_dec, dec_a_frame);
                 if (ret == AVERROR(EAGAIN) || ret == AVERROR_EOF) { ret = 0; break; }
                 if (ret < 0) goto cleanup;
-                int64_t delay_48k = swr_get_delay(swr, 48000);
-                int64_t frame_pts_48k = running_a_48k;
-                int64_t a_ts = dec_a_frame->best_effort_timestamp;
-                if (a_ts == AV_NOPTS_VALUE) a_ts = dec_a_frame->pts;
-                if (a_ts != AV_NOPTS_VALUE) {
-                    frame_pts_48k = av_rescale_q(a_ts, in_a->time_base, (AVRational){ 1, 48000 }) - delay_48k;
-                }
-                int max_out = (int)av_rescale_rnd(
-                    swr_get_delay(swr, a_dec->sample_rate) + dec_a_frame->nb_samples,
-                    48000, a_dec->sample_rate, AV_ROUND_UP) + 64;
-                if (max_out > swr_buf_samples) {
-                    if (swr_buf) { av_freep(&swr_buf[0]); av_freep(&swr_buf); }
-                    ret = av_samples_alloc_array_and_samples(&swr_buf, NULL, out_channels,
-                        max_out, AV_SAMPLE_FMT_FLTP, 0);
-                    if (ret < 0) { av_frame_unref(dec_a_frame); goto cleanup; }
-                    swr_buf_samples = max_out;
-                }
-                int out_nb = swr_convert(swr, swr_buf, max_out,
-                    (const uint8_t **)dec_a_frame->extended_data, dec_a_frame->nb_samples);
+                ret = eb_aresamp_process_frame(&aresamp, dec_a_frame, in_a,
+                    &running_a_48k, &running_a_init, discont_thresh_48k,
+                    start_48k, clip_dur_48k, &next_out_sample, &audio_done,
+                    fifo, a_enc, enc_a_frame, out_fmt, out_a, enc_pkt,
+                    &aac_pts, &audio_packets, &output, cancel);
                 av_frame_unref(dec_a_frame);
-                if (out_nb < 0) { ret = out_nb; goto cleanup; }
-                running_a_48k = frame_pts_48k + out_nb;
-                ret = feed_resampled_samples(swr_buf, out_nb, frame_pts_48k, start_48k, clip_dur_48k,
-                    out_channels, &next_out_sample, &audio_done, fifo, a_enc, enc_a_frame,
-                    out_fmt, out_a, enc_pkt, &aac_pts, &audio_packets, &output);
                 if (ret < 0) goto cleanup;
                 if (audio_done) break;
             }
         }
-        /* Flush SwrContext */
-        if (!audio_done && swr_buf && swr_buf_samples > 0) {
-            int out_nb = swr_convert(swr, swr_buf, swr_buf_samples, NULL, 0);
-            if (out_nb > 0) {
-                ret = feed_resampled_samples(swr_buf, out_nb, running_a_48k, start_48k, clip_dur_48k,
-                    out_channels, &next_out_sample, &audio_done, fifo, a_enc, enc_a_frame,
-                    out_fmt, out_a, enc_pkt, &aac_pts, &audio_packets, &output);
-                if (ret < 0) goto cleanup;
-            }
+        /* Drain SwrContext completely */
+        if (!audio_done) {
+            ret = eb_aresamp_flush(&aresamp, &running_a_48k, start_48k, clip_dur_48k,
+                &next_out_sample, &audio_done, fifo, a_enc, enc_a_frame,
+                out_fmt, out_a, enc_pkt, &aac_pts, &audio_packets, &output, cancel);
+            if (ret < 0) goto cleanup;
+        }
+        /* Pad remaining audio tail with silence if source audio ended before clip_dur_48k */
+        if (next_out_sample < clip_dur_48k) {
+            ret = push_silence_samples(fifo, out_channels, clip_dur_48k - next_out_sample,
+                a_enc, enc_a_frame, out_fmt, out_a, enc_pkt, &aac_pts, clip_dur_48k,
+                &audio_packets, &output, cancel);
+            if (ret < 0) goto cleanup;
+            next_out_sample = clip_dur_48k;
         }
         ret = pump_audio_fifo(fifo, a_enc, enc_a_frame, out_fmt, out_a, enc_pkt,
             &aac_pts, clip_dur_48k, 1, &audio_packets, &output);
@@ -1824,7 +2153,7 @@ int eb_clip_extract_accurate(
         atomic_store_explicit(progress_packets, seen_packets, memory_order_relaxed);
     }
 
-    int64_t expected_out_dur = av_rescale_q(end_tick - start_tick, in_v->time_base, out_v->time_base);
+    int64_t expected_out_dur = av_rescale_q(clip_span_ticks, in_v->time_base, out_v->time_base);
     if (max_v_end_pts <= 0) max_v_end_pts = expected_out_dur > 0 ? expected_out_dur : nom_out_dur;
 
     out->actual_start_tick = start_tick;
@@ -1840,16 +2169,13 @@ int eb_clip_extract_accurate(
     out->out_tb_den = out_v->time_base.den;
     out->out_fps_num = fps_num;
     out->out_fps_den = fps_den;
-    out->has_audio = (out_a != NULL) ? 1 : 0;
+    out->has_audio = (out_a != NULL && audio_packets > 0) ? 1 : 0;
     out->padded_odd_dim = padded;
     out->actual_mode = 1;
     ret = 0;
 
 cleanup:
-    if (swr_buf) {
-        av_freep(&swr_buf[0]);
-        av_freep(&swr_buf);
-    }
+    eb_aresamp_free(&aresamp);
     eb_vconv_free(&vconv);
     av_frame_free(&enc_a_frame);
     av_frame_free(&dec_a_frame);
@@ -1859,7 +2185,6 @@ cleanup:
     av_packet_free(&enc_pkt);
     av_packet_free(&pkt);
     av_audio_fifo_free(fifo);
-    swr_free(&swr);
     avcodec_free_context(&a_enc);
     avcodec_free_context(&a_dec);
     avcodec_free_context(&v_enc);

@@ -1,74 +1,83 @@
 {
   "duration_ms": 7200000,
   "fixture": "stream_2h_320x180.mp4",
+  "inflight_mid_gop_preempted": true,
+  "inflight_preemption_ms": 0.011408,
   "keyframe_count": 3600,
   "memory": [
-    "VmHWM:\t   93248 kB",
-    "VmRSS:\t   84800 kB"
+    "VmHWM:\t   93920 kB",
+    "VmRSS:\t   85264 kB"
   ],
   "mode0_keyframe_scrub": {
     "count": 50,
-    "max_ms": 1.180665,
-    "p50_ms": 0.010529,
-    "p95_ms": 1.089652
+    "max_ms": 1.213182,
+    "p50_ms": 0.823316,
+    "p95_ms": 1.151413
   },
   "mode1_exact_cold_gop_scrub": {
     "count": 50,
-    "max_ms": 9.698754000000001,
-    "p50_ms": 3.729679,
-    "p95_ms": 9.386349000000001
+    "max_ms": 17.539928,
+    "p50_ms": 8.223503000000001,
+    "p95_ms": 13.424443
   },
   "oracle_checks": [
     {
       "exact_rgba_match": true,
-      "ffmpeg_oracle_sha256": "2105ea375662bf1a4aeb1e118643539af058a6fee541996e1c284d89102a3742",
+      "ffmpeg_oracle_sha256": "db1a5a111c0619c00d7ef22fc4bbdbdaf6aedc5c5998dae8cf6502f8515a43c0",
       "height": 180,
-      "ms": 5877100,
-      "pts": 90272256,
-      "scrubber_sha256": "2105ea375662bf1a4aeb1e118643539af058a6fee541996e1c284d89102a3742",
+      "ms": 588766,
+      "pts": 9043456,
+      "requested_ms": 588791,
+      "requested_pts": 9043829,
+      "scrubber_sha256": "db1a5a111c0619c00d7ef22fc4bbdbdaf6aedc5c5998dae8cf6502f8515a43c0",
       "width": 320
     },
     {
       "exact_rgba_match": true,
-      "ffmpeg_oracle_sha256": "af83e66c74969e09dfa4249384b55af14bfa4023fa905c7fb003212d9af0769f",
+      "ffmpeg_oracle_sha256": "076c426bff2149c326961b14931a19fb423ede48abe1325d89be08a06d22a53a",
       "height": 180,
-      "ms": 6024000,
-      "pts": 92528640,
-      "scrubber_sha256": "af83e66c74969e09dfa4249384b55af14bfa4023fa905c7fb003212d9af0769f",
+      "ms": 1617066,
+      "pts": 24838144,
+      "requested_ms": 1617077,
+      "requested_pts": 24838302,
+      "scrubber_sha256": "076c426bff2149c326961b14931a19fb423ede48abe1325d89be08a06d22a53a",
       "width": 320
     },
     {
       "exact_rgba_match": true,
-      "ffmpeg_oracle_sha256": "e1736a2323fc43528163f0507008565e33eee502ab03a0cb383905ce642d0b91",
+      "ffmpeg_oracle_sha256": "78b67812c63841a611d7d6b70f790138d1e42d15bb349bf537238d19eae55cc8",
       "height": 180,
-      "ms": 4114333,
-      "pts": 63196160,
-      "scrubber_sha256": "e1736a2323fc43528163f0507008565e33eee502ab03a0cb383905ce642d0b91",
+      "ms": 5583300,
+      "pts": 85759488,
+      "requested_ms": 5583322,
+      "requested_pts": 85759825,
+      "scrubber_sha256": "78b67812c63841a611d7d6b70f790138d1e42d15bb349bf537238d19eae55cc8",
       "width": 320
     }
   ],
-  "preemption_ms": 0.002039,
-  "preemption_returned_preempted": true,
   "preview_size": [
     320,
     180
   ],
+  "stale_request_rejected": true,
+  "stale_request_rejection_ms": 0.001328,
   "step_next_intra_gop": {
     "count": 20,
-    "max_ms": 0.126802,
-    "p50_ms": 0.109324,
-    "p95_ms": 0.126802
+    "max_ms": 0.14813700000000002,
+    "p50_ms": 0.10806400000000001,
+    "p95_ms": 0.14813700000000002
   },
   "step_prev_cold_gop": {
     "count": 10,
-    "max_ms": 3.695554,
-    "p50_ms": 3.181274,
-    "p95_ms": 3.695554
+    "max_ms": 9.246442,
+    "p50_ms": 8.892133,
+    "p95_ms": 9.246442
   },
   "step_prev_lru_hit": {
     "count": 10,
-    "max_ms": 0.008282,
-    "p50_ms": 0.007824,
-    "p95_ms": 0.008282
-  }
+    "max_ms": 0.008753,
+    "p50_ms": 0.008461999999999999,
+    "p95_ms": 0.008753
+  },
+  "unique_jump_targets": 50
 }

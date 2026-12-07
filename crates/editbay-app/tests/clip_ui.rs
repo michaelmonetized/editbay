@@ -165,7 +165,63 @@ fn clip_extract_keyboard_workflow_accesskit_crash_resilience_and_export_worker()
         labels.iter().any(|l| l.contains("Batch export clips")),
         "expected accessible Batch Export button"
     );
+    let scrubber_ak_id = studio.clip.scrubber_id().accesskit_id();
+    let update = full
+        .platform_output
+        .accesskit_update
+        .as_ref()
+        .expect("AccessKit update expected");
+    let (_, scrubber_node) = update
+        .nodes
+        .iter()
+        .find(|(id, _)| *id == scrubber_ak_id)
+        .expect("scrubber node must bind ClipPane::scrubber_id()");
+    assert!(
+        scrubber_node.supports_action(egui::accesskit::Action::SetValue),
+        "scrubber must advertise Action::SetValue"
+    );
+    assert!(
+        scrubber_node.supports_action(egui::accesskit::Action::Increment),
+        "scrubber must advertise Action::Increment"
+    );
+    assert!(
+        scrubber_node.supports_action(egui::accesskit::Action::Decrement),
+        "scrubber must advertise Action::Decrement"
+    );
     full.drop_without_applying_deltas();
+
+    // 2b. AccessKit SetValue action and scrubber focus-lock (ArrowRight stays on scrubber)
+    ctx.memory_mut(|m| m.request_focus(studio.clip.scrubber_id()));
+    let ak_req = Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+        action: egui::accesskit::Action::SetValue,
+        target_tree: egui::accesskit::TreeId::ROOT,
+        target_node: scrubber_ak_id,
+        data: Some(egui::accesskit::ActionData::NumericValue(1500.0)),
+    });
+    step_frame(&ctx, &mut studio, vec![ak_req]).drop_without_applying_deltas();
+    assert!(
+        studio.clip.playhead_pts() > 0,
+        "AccessKit SetValue(1500ms) must seek playhead forward"
+    );
+    step_frame(
+        &ctx,
+        &mut studio,
+        vec![key_event(Key::ArrowRight, Modifiers::NONE)],
+    )
+    .drop_without_applying_deltas();
+    assert_eq!(
+        ctx.memory(|m| m.focused()),
+        Some(studio.clip.scrubber_id()),
+        "ArrowRight while scrubber focused must keep focus locked on scrubber"
+    );
+    // Reset to start for keyboard workflow below
+    step_frame(
+        &ctx,
+        &mut studio,
+        vec![key_event(Key::Home, Modifiers::NONE)],
+    )
+    .drop_without_applying_deltas();
+    ctx.memory_mut(|m| m.surrender_focus(studio.clip.scrubber_id()));
 
     // 3. Mouse-free keyboard workflow:
     //    I (mark in at 0s) -> Shift+Right twice (jump to keyframe 2 = 2s) -> O -> M (commit Clip 001)

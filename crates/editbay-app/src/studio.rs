@@ -141,6 +141,7 @@ pub struct Studio {
     new_profile: [u32; 4],
     rename: Option<(Uuid, DocumentVersion, String)>,
     close_guard: Option<Uuid>,
+    close_export_guard: bool,
     close_after_save: bool,
     quit: bool,
     recovery_preview: Option<PathBuf>,
@@ -237,6 +238,7 @@ impl Studio {
             new_profile: [1920, 1080, 24, 1],
             rename: None,
             close_guard: None,
+            close_export_guard: false,
             close_after_save: false,
             quit: false,
             recovery_preview: None,
@@ -279,6 +281,7 @@ impl Studio {
         self.create_name.is_some()
             || self.rename.is_some()
             || self.close_guard.is_some()
+            || self.close_export_guard
             || self.dialog.is_some()
             || self.manual
             || self.settings.is_some()
@@ -307,6 +310,7 @@ impl Studio {
     /// surfacing clear actionable error notices for unreadable or unsupported files.
     pub fn classify_and_open_paths(&mut self, paths: Vec<PathBuf>, _ctx: &egui::Context) {
         let mut projects = Vec::new();
+        let mut videos = Vec::new();
         for path in paths {
             let meta = match std::fs::metadata(&path) {
                 Ok(m) => m,
@@ -335,7 +339,7 @@ impl Studio {
             if ext == "editbay" {
                 projects.push(path);
             } else if is_video_path(&path) {
-                self.pending_video_opens.push_back(path);
+                videos.push(path);
             } else {
                 self.push_error(
                     "Unsupported file type",
@@ -351,6 +355,20 @@ impl Studio {
         }
         if !projects.is_empty() {
             self.workspace.open(projects);
+        }
+        if let Some(first_video) = videos.first() {
+            self.pending_video_opens.clear();
+            self.pending_video_opens.push_back(first_video.clone());
+            if videos.len() > 1 {
+                self.push_error(
+                    "Opened first video for clip extraction",
+                    format!(
+                        "Clip extraction opens one recording at a time; skipped {} additional video(s).",
+                        videos.len() - 1
+                    ),
+                    Some(first_video.clone()),
+                );
+            }
         }
     }
 
@@ -398,7 +416,12 @@ impl Studio {
             self.timeline
                 .poll(&mut self.workspace, &mut self.preview, !self.welcome, ctx);
         }
-        if let Some(video_path) = self.pending_video_opens.pop_front() {
+        if self.mode != WorkspaceMode::ClipExtract || self.welcome {
+            self.clip.pause_playback();
+        }
+        if !self.workspace.busy()
+            && let Some(video_path) = self.pending_video_opens.pop_front()
+        {
             if self.workspace.active.is_none() {
                 let title = video_path
                     .file_stem()
@@ -917,8 +940,20 @@ impl Studio {
         if self.quit {
             if let Some(tab) = self.workspace.tabs.iter().find(|tab| tab.dirty()) {
                 self.close_guard = Some(tab.id);
+            } else if self.clip.exporting() {
+                self.close_export_guard = true;
             } else {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                self.delivery.cancel();
+                self.clip.cancel_all();
+                if self.dialog.is_none()
+                    && !self.preferences.busy()
+                    && !self.workspace.busy()
+                    && !self.bank.busy()
+                    && !self.delivery.busy()
+                    && !self.clip.busy()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
             }
         }
         if self.workspace.tabs.is_empty() {
@@ -986,16 +1021,22 @@ impl Studio {
         .iter()
         .any(|c| c.eq_ignore_ascii_case(&'E'))
             || (!shortcuts.redo_shift && shortcuts.redo.eq_ignore_ascii_case(&'E'));
+        let ui_allows_global = !ctx.text_edit_focused() && !egui::Popup::is_any_open(ctx);
         if pressed(key(shortcuts.new_project), false) {
             self.create_name = Some("Untitled project".into());
             self.focus_name = true;
         }
-        if !shift_o_claimed && pressed(egui::Key::O, true) {
+        if ui_allows_global && !shift_o_claimed && pressed(egui::Key::O, true) {
             self.choose(DialogAction::OpenVideo, "", ctx);
         }
-        if !ctrl_e_claimed
+        if ui_allows_global
+            && !ctrl_e_claimed
             && !self.welcome
             && self.mode == WorkspaceMode::ClipExtract
+            && self
+                .workspace
+                .active
+                .is_some_and(|id| self.clip.can_open_export_modal(&self.workspace, id))
             && pressed(egui::Key::E, false)
         {
             self.clip.open_export_modal(&self.home);
@@ -1009,11 +1050,13 @@ impl Studio {
             } else if pressed(key(shortcuts.save), false) {
                 self.save_tab(id, false, false, ctx);
             }
-            if !ctx.text_edit_focused() && pressed(key(shortcuts.redo), shortcuts.redo_shift) {
+            let can_history = !ctx.text_edit_focused()
+                && !(self.mode == WorkspaceMode::ClipExtract && self.clip.is_renaming());
+            if can_history && pressed(key(shortcuts.redo), shortcuts.redo_shift) {
                 if let Err(error) = self.workspace.history(id, true) {
                     self.message = Some(error);
                 }
-            } else if !ctx.text_edit_focused()
+            } else if can_history
                 && pressed(key(shortcuts.undo), false)
                 && let Err(error) = self.workspace.history(id, false)
             {
@@ -1803,13 +1846,7 @@ impl Studio {
         egui::ScrollArea::vertical()
             .id_salt("document")
             .show(ui, |ui| {
-                let interactive = self.dialog.is_none()
-                    && self.create_name.is_none()
-                    && self.rename.is_none()
-                    && self.close_guard.is_none()
-                    && self.settings.is_none()
-                    && !self.manual
-                    && !self.bank.opened;
+                let interactive = !self.modal_active();
                 if ui.available_width() >= 640. {
                     ui.columns(2, |columns| {
                         let height = columns[1].available_height();
@@ -2162,8 +2199,20 @@ impl Studio {
                                     self.workspace.tabs.iter().find(|tab| tab.dirty())
                                 {
                                     self.close_guard = Some(tab.id);
+                                } else if self.clip.exporting() {
+                                    self.close_export_guard = true;
                                 } else {
-                                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    self.delivery.cancel();
+                                    self.clip.cancel_all();
+                                    if self.dialog.is_none()
+                                        && !self.preferences.busy()
+                                        && !self.workspace.busy()
+                                        && !self.bank.busy()
+                                        && !self.delivery.busy()
+                                        && !self.clip.busy()
+                                    {
+                                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                                    }
                                 }
                             }
                         }
@@ -2175,6 +2224,30 @@ impl Studio {
                     }
                 });
             });
+        }
+        if self.close_export_guard {
+            let mut keep = true;
+            let modal = egui::Modal::new(egui::Id::new("close-clip-export")).show(ctx, |ui| {
+                ui.heading("Batch clip export in progress");
+                ui.label("Closing EditBay now will cancel the active batch clip export and clean up partial outputs.");
+                ui.horizontal(|ui| {
+                    if ui.button("Cancel export and quit").clicked() {
+                        self.quit = true;
+                        self.delivery.cancel();
+                        self.clip.cancel_all();
+                        keep = false;
+                    }
+                    if ui.button("Keep exporting").clicked() {
+                        self.quit = false;
+                        keep = false;
+                    }
+                });
+            });
+            if modal.should_close() {
+                self.quit = false;
+                keep = false;
+            }
+            self.close_export_guard = keep;
         }
         if let Some(path) = &self.recovery_preview {
             let record = self
@@ -2395,6 +2468,9 @@ impl Studio {
     }
 
     fn render_drop_overlay(&self, ctx: &egui::Context) {
+        if self.quit || self.modal_active() || self.clip.exporting() {
+            return;
+        }
         let hovered_count = ctx.input(|i| i.raw.hovered_files.len());
         if hovered_count == 0 {
             return;
@@ -2506,7 +2582,7 @@ impl eframe::App for Studio {
         self.frame_started = Instant::now();
         self.tick(ctx);
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
-        if !dropped.is_empty() {
+        if !dropped.is_empty() && !self.quit && !self.modal_active() && !self.clip.exporting() {
             let dropped_paths: Vec<PathBuf> = dropped
                 .iter()
                 .map(|file| file.path().to_path_buf())
@@ -2514,9 +2590,6 @@ impl eframe::App for Studio {
             self.classify_and_open_paths(dropped_paths, ctx);
         }
         if ctx.input(|input| input.viewport().close_requested()) {
-            self.quit = true;
-            self.delivery.cancel();
-            self.clip.cancel_all();
             if self.bank.dirty() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.quit = false;
@@ -2524,19 +2597,30 @@ impl eframe::App for Studio {
                 self.message = Some("Save or discard bank details before closing EditBay".into());
             } else if let Some(tab) = self.workspace.tabs.iter().find(|tab| tab.dirty()) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.quit = true;
                 self.close_guard = Some(tab.id);
-            } else if self.dialog.is_some()
-                || self.preferences.busy()
-                || self.workspace.busy()
-                || self.bank.busy()
-                || self.delivery.busy()
-                || self.clip.busy()
-            {
+            } else if self.clip.exporting() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.quit = true;
+                self.close_export_guard = true;
+            } else {
+                self.quit = true;
+                self.delivery.cancel();
+                self.clip.cancel_all();
+                if self.dialog.is_some()
+                    || self.preferences.busy()
+                    || self.workspace.busy()
+                    || self.bank.busy()
+                    || self.delivery.busy()
+                    || self.clip.busy()
+                {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                }
             }
         }
         if self.quit
             && self.close_guard.is_none()
+            && !self.close_export_guard
             && self.dialog.is_none()
             && !self.preferences.busy()
             && !self.workspace.busy()

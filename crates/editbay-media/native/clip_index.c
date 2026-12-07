@@ -106,7 +106,15 @@ static void normalize_fps(AVFormatContext *fmt, AVStream *st, uint64_t packet_co
     int64_t span_ticks, int *fps_num, int *fps_den, uint32_t *flags) {
     AVRational r = av_guess_frame_rate(fmt, st, NULL);
     int bad = (r.num <= 0 || r.den <= 0 || (int64_t)r.num > (int64_t)r.den * 240);
-    if (!bad && st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0) {
+    if (st->r_frame_rate.num > 0 && st->r_frame_rate.den > 0 &&
+        st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0) {
+        double avg = av_q2d(st->avg_frame_rate);
+        double real_fps = av_q2d(st->r_frame_rate);
+        if (avg > 0.0 && real_fps > 0.0) {
+            double diff = avg > real_fps ? (avg - real_fps) / real_fps : (real_fps - avg) / real_fps;
+            if (diff > 0.02) *flags |= EB_IDX_VFR_SUSPECTED;
+        }
+    } else if (!bad && st->avg_frame_rate.num > 0 && st->avg_frame_rate.den > 0) {
         double avg = av_q2d(st->avg_frame_rate);
         double guess = av_q2d(r);
         if (avg > 0.0 && guess > 0.0) {
@@ -114,8 +122,10 @@ static void normalize_fps(AVFormatContext *fmt, AVStream *st, uint64_t packet_co
             if (diff > 0.02) *flags |= EB_IDX_VFR_SUSPECTED;
         }
     }
-    if (bad && packet_count > 1 && span_ticks > 0 && st->time_base.num > 0 && st->time_base.den > 0) {
+    if (bad) {
         *flags |= EB_IDX_VFR_SUSPECTED;
+    }
+    if (bad && packet_count > 1 && span_ticks > 0 && st->time_base.num > 0 && st->time_base.den > 0) {
         __int128 num = (__int128)packet_count * (__int128)st->time_base.den;
         __int128 den = (__int128)span_ticks * (__int128)st->time_base.num;
         if (num > 0 && den > 0) {
@@ -211,7 +221,7 @@ static int try_fastpath_index(AVFormatContext *fmt, int video_stream,
     if (is_mp4) {
         if ((uint64_t)nb_entries > max_video_packets) return EB_ERR_PACKET_CAP;
         if (st->codecpar->video_delay != 0) return 0;
-        /* Probe up to 16 non-discarded video packets to verify pts == dts. */
+        /* Probe up to 16 non-discarded video packets to verify pts == dts and non-fragmented index. */
         AVPacket *pkt = av_packet_alloc();
         if (!pkt) return AVERROR(ENOMEM);
         for (unsigned int i = 0; i < fmt->nb_streams; i++) {
@@ -242,19 +252,37 @@ static int try_fastpath_index(AVFormatContext *fmt, int video_stream,
         }
         av_packet_free(&pkt);
         if (!ok || checked == 0) return 0;
+        /* Reject fragmented MP4s whose index grows lazily during reading. */
+        if (avformat_index_get_entries_count(st) != nb_entries) return 0;
 
         uint64_t vid_count = 0;
         int64_t first_pts = AV_NOPTS_VALUE;
         int64_t last_pts = AV_NOPTS_VALUE;
+        int have_discard_kf = 0;
+        EBKeyframeTmp discard_kf = { 0 };
         for (int i = 0; i < nb_entries; i++) {
             if ((i & 4095) == 0 && eb_cancelled(cancel)) return AVERROR_EXIT;
             const AVIndexEntry *e = avformat_index_get_entry(st, i);
-            if (!e || (e->flags & AVINDEX_DISCARD_FRAME)) continue;
+            if (!e) continue;
             if (e->timestamp == AV_NOPTS_VALUE) { *kf_len = 0; return 0; }
+            if (e->flags & AVINDEX_DISCARD_FRAME) {
+                if (e->flags & AVINDEX_KEYFRAME) {
+                    discard_kf = (EBKeyframeTmp){
+                        .pts = e->timestamp,
+                        .dts = e->timestamp,
+                        .pos = e->pos,
+                        .frame_index = 0,
+                        .open_gop = 1
+                    };
+                    have_discard_kf = 1;
+                }
+                continue;
+            }
             if (vid_count >= max_video_packets) return EB_ERR_PACKET_CAP;
             if (first_pts == AV_NOPTS_VALUE || e->timestamp < first_pts) first_pts = e->timestamp;
             if (last_pts == AV_NOPTS_VALUE || e->timestamp > last_pts) last_pts = e->timestamp;
             if (e->flags & AVINDEX_KEYFRAME) {
+                have_discard_kf = 0;
                 EBKeyframeTmp item = {
                     .pts = e->timestamp,
                     .dts = e->timestamp,
@@ -264,16 +292,34 @@ static int try_fastpath_index(AVFormatContext *fmt, int video_stream,
                 };
                 int pr = push_kf(kfs, kf_len, kf_cap, max_keyframes, item);
                 if (pr < 0) return pr;
+            } else if (have_discard_kf) {
+                /* Retain pre-roll edit-list keyframe so the opening GOP stays seekable. */
+                int pr = push_kf(kfs, kf_len, kf_cap, max_keyframes, discard_kf);
+                if (pr < 0) return pr;
+                have_discard_kf = 0;
             }
             vid_count++;
         }
         if (*kf_len == 0 || first_pts == AV_NOPTS_VALUE) { *kf_len = 0; return 0; }
+        if (first_probe_pts != first_pts) { *kf_len = 0; return 0; }
+        if (st->nb_frames > 0 && vid_count != (uint64_t)st->nb_frames) { *kf_len = 0; return 0; }
         int64_t step = nominal_ticks(st->time_base, av_guess_frame_rate(fmt, st, NULL));
         int64_t end_pts = (last_pts <= INT64_MAX - step) ? (last_pts + step) : last_pts;
-        if (st->duration > 0 && st->start_time != AV_NOPTS_VALUE &&
-            st->start_time <= INT64_MAX - st->duration) {
-            int64_t st_end = st->start_time + st->duration;
-            if (st_end > end_pts) end_pts = st_end;
+        int64_t container_dur = 0;
+        if (st->duration > 0) {
+            container_dur = st->duration;
+        } else if (fmt->duration > 0) {
+            container_dur = av_rescale_q(fmt->duration, AV_TIME_BASE_Q, st->time_base);
+        }
+        if (container_dur > 0) {
+            int64_t origin = (st->start_time != AV_NOPTS_VALUE) ? st->start_time : first_pts;
+            __int128 st_end128 = (__int128)origin + (__int128)container_dur;
+            __int128 max_allowed = (__int128)last_pts + (__int128)step * 3;
+            /* If container duration extends significantly past indexed packets, fall back to full scan (fMP4/sidx). */
+            if (st_end128 > max_allowed) { *kf_len = 0; return 0; }
+            if (st_end128 > (__int128)end_pts && st_end128 <= INT64_MAX) {
+                end_pts = (int64_t)st_end128;
+            }
         }
         out->flags |= EB_IDX_FASTPATH_CONTAINER | EB_IDX_FRAME_INDEX_KNOWN | EB_IDX_PTS_EXACT;
         out->total_video_packets = vid_count;
@@ -283,8 +329,11 @@ static int try_fastpath_index(AVFormatContext *fmt, int video_stream,
         return 1;
     }
 
-    /* MKV / WebM Cues fast path: require container duration (cueless / live MKVs lack
-       Cues and duration and only have the single probed frame from find_stream_info). */
+    /* MKV / WebM Cues fast path:
+       - Require video_delay == 0 (Open-GOP B-frame MKV must use full demux scan so open_gop & dts are exact).
+       - Trigger deferred Cues parsing before reading st->index_entries.
+       - Verify container duration and Cue coverage so cueless/truncated MKVs fall back cleanly. */
+    if (st->codecpar->video_delay != 0) return 0;
     int64_t dur_ticks = 0;
     if (st->duration > 0) {
         dur_ticks = st->duration;
@@ -292,8 +341,16 @@ static int try_fastpath_index(AVFormatContext *fmt, int video_stream,
         dur_ticks = av_rescale_q(fmt->duration, AV_TIME_BASE_Q, st->time_base);
     }
     if (dur_ticks <= 0) return 0;
+
+    int before_entries = nb_entries;
+    if (eb_cancelled(cancel)) return AVERROR_EXIT;
+    (void)av_seek_frame(fmt, video_stream, 0, AVSEEK_FLAG_BACKWARD);
+    if (eb_cancelled(cancel)) return AVERROR_EXIT;
+    nb_entries = avformat_index_get_entries_count(st);
     int64_t ten_sec = av_rescale_q(10, (AVRational){ 1, 1 }, st->time_base);
-    if (nb_entries < 2 && dur_ticks > ten_sec) return 0;
+    if (nb_entries < 2) return 0;
+    /* If seek did not expand the probed index on a short/cueless MKV, prefer exact demux scan. */
+    if (nb_entries <= before_entries && dur_ticks <= ten_sec) return 0;
 
     int64_t first_pts = AV_NOPTS_VALUE;
     int64_t last_pts = AV_NOPTS_VALUE;
@@ -316,7 +373,14 @@ static int try_fastpath_index(AVFormatContext *fmt, int video_stream,
             if (pr < 0) return pr;
         }
     }
-    if (*kf_len == 0 || first_pts == AV_NOPTS_VALUE) { *kf_len = 0; return 0; }
+    if (*kf_len < 2 || first_pts == AV_NOPTS_VALUE) { *kf_len = 0; return 0; }
+    /* Verify Cue span actually covers the recording duration (reject partial probed entries). */
+    __int128 covered = (__int128)last_pts - (__int128)first_pts;
+    __int128 uncovered_tail = (__int128)dur_ticks - covered;
+    __int128 max_gap = (__int128)ten_sec > ((__int128)dur_ticks / 4)
+        ? (__int128)ten_sec : ((__int128)dur_ticks / 4);
+    if (uncovered_tail > max_gap) { *kf_len = 0; return 0; }
+
     int64_t step = nominal_ticks(st->time_base, av_guess_frame_rate(fmt, st, NULL));
     int64_t end_pts = (last_pts <= INT64_MAX - step) ? (last_pts + step) : last_pts;
     if (dur_ticks > 0 && first_pts <= INT64_MAX - dur_ticks) {
@@ -401,11 +465,14 @@ int eb_index_packets(int descriptor, const char *label, int requested_stream,
 
     if (!used_fastpath) {
         kf_len = 0;
-        /* Reopen cleanly or seek back to start before full demux scan. */
+        /* Reopen cleanly before full demux scan; keep bounded index for Matroska so
+           matroskadec records true Cluster byte offsets for each keyframe. */
+        const char *fmt_name = (fmt->iformat && fmt->iformat->name) ? fmt->iformat->name : "";
+        int scan_is_mkv = (strstr(fmt_name, "matroska") != NULL || strstr(fmt_name, "webm") != NULL);
         eb_input_close(&input);
         EBInputOptions scan_opts = {
             .avio_buffer_bytes = 1024 * 1024,
-            .max_index_size = 0,
+            .max_index_size = scan_is_mkv ? (32u * 1024u * 1024u) : 0u,
             .fadvise_sequential = 1,
             .fadvise_dontneed_on_close = 1
         };
@@ -422,7 +489,7 @@ int eb_index_packets(int descriptor, const char *label, int requested_stream,
             return AVERROR(EINVAL);
         }
         st = fmt->streams[video_stream];
-        fmt->max_index_size = 0;
+        if (!scan_is_mkv) fmt->max_index_size = 0;
         for (unsigned int i = 0; i < fmt->nb_streams; i++) {
             if ((int)i != video_stream) fmt->streams[i]->discard = AVDISCARD_ALL;
         }
@@ -442,6 +509,8 @@ int eb_index_packets(int descriptor, const char *label, int requested_stream,
         int have_last_kf = 0;
         size_t last_kf_idx = 0;
         int64_t last_kf_pts = AV_NOPTS_VALUE;
+        int have_discard_kf = 0;
+        EBKeyframeTmp discard_kf = { 0 };
         int all_pts_present = 1;
 
         for (;;) {
@@ -459,7 +528,22 @@ int eb_index_packets(int descriptor, const char *label, int requested_stream,
                 av_packet_unref(pkt);
                 continue;
             }
+            int64_t pts = pkt->pts;
+            if (pts == AV_NOPTS_VALUE) {
+                all_pts_present = 0;
+                pts = pkt->dts;
+            }
             if (pkt->flags & AV_PKT_FLAG_DISCARD) {
+                if ((pkt->flags & AV_PKT_FLAG_KEY) && pts != AV_NOPTS_VALUE) {
+                    discard_kf = (EBKeyframeTmp){
+                        .pts = pts,
+                        .dts = pkt->dts,
+                        .pos = pkt->pos,
+                        .frame_index = 0,
+                        .open_gop = 1
+                    };
+                    have_discard_kf = 1;
+                }
                 av_packet_unref(pkt);
                 continue;
             }
@@ -467,11 +551,6 @@ int eb_index_packets(int descriptor, const char *label, int requested_stream,
                 av_packet_unref(pkt);
                 ret = EB_ERR_PACKET_CAP;
                 break;
-            }
-            int64_t pts = pkt->pts;
-            if (pts == AV_NOPTS_VALUE) {
-                all_pts_present = 0;
-                pts = pkt->dts;
             }
             if (pts == AV_NOPTS_VALUE) {
                 av_packet_unref(pkt);
@@ -485,10 +564,22 @@ int eb_index_packets(int descriptor, const char *label, int requested_stream,
             if (end_pts == AV_NOPTS_VALUE || pkt_end > end_pts) end_pts = pkt_end;
 
             if (pkt->flags & AV_PKT_FLAG_KEY) {
+                have_discard_kf = 0;
+                int64_t kf_pos = pkt->pos;
+                if (scan_is_mkv) {
+                    int idx_n = avformat_index_get_entries_count(st);
+                    if (idx_n > 0) {
+                        const AVIndexEntry *last_e = avformat_index_get_entry(st, idx_n - 1);
+                        if (last_e && (last_e->flags & AVINDEX_KEYFRAME) &&
+                            last_e->timestamp == pts && last_e->pos >= 0) {
+                            kf_pos = last_e->pos;
+                        }
+                    }
+                }
                 EBKeyframeTmp item = {
                     .pts = pts,
                     .dts = pkt->dts,
-                    .pos = pkt->pos,
+                    .pos = kf_pos,
                     .frame_index = video_packets <= UINT32_MAX ? (uint32_t)video_packets : UINT32_MAX,
                     .open_gop = 0
                 };
@@ -500,8 +591,22 @@ int eb_index_packets(int descriptor, const char *label, int requested_stream,
                 have_last_kf = 1;
                 last_kf_idx = kf_len - 1;
                 last_kf_pts = pts;
-            } else if (have_last_kf && pts < last_kf_pts) {
-                kfs[last_kf_idx].open_gop = 1;
+            } else {
+                if (have_discard_kf) {
+                    /* Retain pre-roll edit-list keyframe so the opening GOP stays seekable. */
+                    ret = push_kf(&kfs, &kf_len, &kf_cap, max_keyframes, discard_kf);
+                    if (ret < 0) {
+                        av_packet_unref(pkt);
+                        break;
+                    }
+                    have_last_kf = 1;
+                    last_kf_idx = kf_len - 1;
+                    last_kf_pts = discard_kf.pts;
+                    have_discard_kf = 0;
+                }
+                if (have_last_kf && pts < last_kf_pts) {
+                    kfs[last_kf_idx].open_gop = 1;
+                }
             }
 
             video_packets++;
@@ -536,7 +641,11 @@ int eb_index_packets(int descriptor, const char *label, int requested_stream,
         out->end_pts = end_pts;
     }
 
-    int64_t span = (out->end_pts > out->first_pts) ? (out->end_pts - out->first_pts) : 0;
+    int64_t span = 0;
+    if (out->end_pts > out->first_pts) {
+        __int128 diff = (__int128)out->end_pts - (__int128)out->first_pts;
+        span = diff > INT64_MAX ? INT64_MAX : (int64_t)diff;
+    }
     normalize_fps(fmt, st, out->total_video_packets, span,
         &out->fps_num, &out->fps_den, &out->flags);
 
@@ -564,11 +673,24 @@ typedef struct {
     int sws_src_fmt;
     int sws_colorspace;
     int sws_range;
+    int sws_flags;
     int has_pending;
     int decoder_needs_seek;
     int64_t last_decoded_pts;
     int64_t current_gop_kf_pts;
 } EBScrubber;
+
+static int64_t frame_pts(const AVFrame *f) {
+    if (!f) return AV_NOPTS_VALUE;
+    return (f->best_effort_timestamp != AV_NOPTS_VALUE) ? f->best_effort_timestamp : f->pts;
+}
+
+static int64_t effective_seek_ts(int64_t keyframe_pts, int64_t keyframe_dts) {
+    if (keyframe_dts != AV_NOPTS_VALUE && keyframe_dts < keyframe_pts) {
+        return keyframe_dts;
+    }
+    return keyframe_pts;
+}
 
 static int scrubber_preempted(EBScrubber *s, const _Atomic uint64_t *latest_serial,
     uint64_t request_serial) {
@@ -684,11 +806,22 @@ failed:
 int eb_scrubber_seed_keyframes(EBScrubber *s, const int64_t *pts, const int64_t *dts,
     const int64_t *pos, uint32_t count) {
     if (!s || !s->input.format) return AVERROR(EINVAL);
-    AVStream *st = s->input.format->streams[s->stream];
-    if (avformat_index_get_entries_count(st) > 0) return 0;
+    if (count > 0 && (!pts || !pos)) return AVERROR(EINVAL);
+    AVFormatContext *fmt = s->input.format;
+    AVStream *st = fmt->streams[s->stream];
+    const char *name = (fmt->iformat && fmt->iformat->name) ? fmt->iformat->name : "";
+    int is_mkv = (strstr(name, "matroska") != NULL || strstr(name, "webm") != NULL);
+    if (is_mkv) {
+        /* Trigger deferred Cues parsing first so we know if container Cues already exist. */
+        (void)av_seek_frame(fmt, s->stream, 0, AVSEEK_FLAG_BACKWARD);
+    }
+    int existing = avformat_index_get_entries_count(st);
+    if ((uint32_t)existing >= count && existing > 0) return 0;
     for (uint32_t i = 0; i < count; i++) {
         if (pos[i] < 0) continue;
-        int64_t ts = (dts && dts[i] != AV_NOPTS_VALUE) ? dts[i] : pts[i];
+        int64_t ts = is_mkv
+            ? pts[i]
+            : ((dts && dts[i] != AV_NOPTS_VALUE) ? dts[i] : pts[i]);
         if (ts == AV_NOPTS_VALUE) continue;
         int r = av_add_index_entry(st, pos[i], ts, 0, 0, AVINDEX_KEYFRAME);
         if (r < 0) return r;
@@ -735,11 +868,17 @@ static int scale_frame_to_rgba(EBScrubber *s, AVFrame *f, uint8_t *rgba_out,
             ? SWS_CS_ITU709 : SWS_CS_ITU601;
 
     int flags = fast_scale ? SWS_FAST_BILINEAR : SWS_BILINEAR;
+    struct SwsContext *prev_sws = s->sws;
     s->sws = sws_getCachedContext(s->sws, f->width, f->height, src_fmt,
         s->dst_width, s->dst_height, AV_PIX_FMT_RGBA, flags, NULL, NULL, NULL);
-    if (!s->sws) return AVERROR(ENOMEM);
+    if (!s->sws) {
+        s->sws_src_fmt = AV_PIX_FMT_NONE;
+        s->sws_flags = 0;
+        return AVERROR(ENOMEM);
+    }
 
-    if (is_yuv && (s->sws_src_w != f->width || s->sws_src_h != f->height ||
+    if (is_yuv && (s->sws != prev_sws || s->sws_flags != flags ||
+            s->sws_src_w != f->width || s->sws_src_h != f->height ||
             s->sws_src_fmt != (int)src_fmt || s->sws_colorspace != sws_cs ||
             s->sws_range != full_range)) {
         const int *coeffs = sws_getCoefficients(sws_cs);
@@ -750,6 +889,12 @@ static int scale_frame_to_rgba(EBScrubber *s, AVFrame *f, uint8_t *rgba_out,
         s->sws_src_fmt = (int)src_fmt;
         s->sws_colorspace = sws_cs;
         s->sws_range = full_range;
+        s->sws_flags = flags;
+    } else if (!is_yuv) {
+        s->sws_src_w = f->width;
+        s->sws_src_h = f->height;
+        s->sws_src_fmt = (int)src_fmt;
+        s->sws_flags = flags;
     }
 
     uint8_t *dst_planes[4] = { rgba_out, NULL, NULL, NULL };
@@ -761,12 +906,24 @@ static int scale_frame_to_rgba(EBScrubber *s, AVFrame *f, uint8_t *rgba_out,
     return (int)needed;
 }
 
+static void scrubber_invalidate(EBScrubber *s) {
+    s->decoder_needs_seek = 1;
+    s->has_pending = 0;
+    s->last_decoded_pts = AV_NOPTS_VALUE;
+    s->current_gop_kf_pts = AV_NOPTS_VALUE;
+    if (s->pending_frame) av_frame_unref(s->pending_frame);
+}
+
 static int scrubber_seek_to(EBScrubber *s, int64_t ts) {
+    s->decoder_needs_seek = 1;
     int ret = avformat_seek_file(s->input.format, s->stream, INT64_MIN, ts, ts, 0);
     if (ret < 0) {
         ret = av_seek_frame(s->input.format, s->stream, ts, AVSEEK_FLAG_BACKWARD);
     }
-    if (ret < 0) return ret;
+    if (ret < 0) {
+        scrubber_invalidate(s);
+        return ret;
+    }
     avcodec_flush_buffers(s->codec);
     av_packet_unref(s->packet);
     av_frame_unref(s->frame);
@@ -779,7 +936,8 @@ static int scrubber_seek_to(EBScrubber *s, int64_t ts) {
 
 static int receive_one_frame(EBScrubber *s, AVFrame *dst,
     const _Atomic uint64_t *latest_serial, uint64_t request_serial,
-    int *packets_used, int64_t target_pts, int64_t reorder_margin, int allow_nonref_skip) {
+    int *packets_used, int64_t target_pts, int64_t reorder_margin,
+    int allow_nonref_skip, int *used_nonref_skip) {
     int draining = 0;
     for (;;) {
         int pre = scrubber_preempted(s, latest_serial, request_serial);
@@ -812,6 +970,7 @@ static int receive_one_frame(EBScrubber *s, AVFrame *dst,
                 target_pts > INT64_MIN + reorder_margin &&
                 s->packet->pts < target_pts - reorder_margin) {
                 s->codec->skip_frame = AVDISCARD_NONREF;
+                if (used_nonref_skip) *used_nonref_skip = 1;
             } else {
                 s->codec->skip_frame = AVDISCARD_DEFAULT;
             }
@@ -824,15 +983,17 @@ static int receive_one_frame(EBScrubber *s, AVFrame *dst,
 }
 
 int eb_scrubber_decode(EBScrubber *s, int mode, int64_t target_pts, int64_t keyframe_pts,
-    int64_t nominal_frame_ticks, const _Atomic uint64_t *latest_serial, uint64_t request_serial,
+    int64_t keyframe_dts, int64_t nominal_frame_ticks,
+    const _Atomic uint64_t *latest_serial, uint64_t request_serial,
     uint8_t *rgba_out, size_t capacity, int64_t *out_pts) {
     if (!s || !rgba_out || !out_pts) return AVERROR(EINVAL);
     int pre = scrubber_preempted(s, latest_serial, request_serial);
     if (pre < 0) return pre;
+    int64_t seek_ts = effective_seek_ts(keyframe_pts, keyframe_dts);
 
     if (mode == 0) {
         /* Mode 0: Keyframe-only single IDR decode + immediate drain. */
-        int ret = scrubber_seek_to(s, keyframe_pts);
+        int ret = scrubber_seek_to(s, seek_ts);
         if (ret < 0) return ret;
         s->codec->skip_frame = AVDISCARD_DEFAULT;
         s->decoder_needs_seek = 1;
@@ -855,9 +1016,27 @@ int eb_scrubber_decode(EBScrubber *s, int mode, int64_t target_pts, int64_t keyf
                 av_packet_unref(s->packet);
                 continue;
             }
+            int is_discard = (s->packet->flags & AV_PKT_FLAG_DISCARD) != 0;
+            int64_t pkt_pts = s->packet->pts != AV_NOPTS_VALUE ? s->packet->pts : s->packet->dts;
+            if (pkt_pts != AV_NOPTS_VALUE && pkt_pts < keyframe_pts && !is_discard) {
+                av_packet_unref(s->packet);
+                continue;
+            }
             ret = avcodec_send_packet(s->codec, s->packet);
             av_packet_unref(s->packet);
             if (ret < 0 && ret != AVERROR(EAGAIN)) return ret;
+            if (is_discard) {
+                /* Pre-roll edit-list keyframe: decode forward until first visible frame. */
+                int fb_packets = packets_read;
+                ret = receive_one_frame(s, s->frame, latest_serial, request_serial,
+                    &fb_packets, AV_NOPTS_VALUE, 0, 0, NULL);
+                if (ret == 0) {
+                    got_frame = 1;
+                    break;
+                }
+                if (ret < 0 && ret != AVERROR_EOF) return ret;
+                break;
+            }
             ret = avcodec_receive_frame(s->codec, s->frame);
             if (ret == AVERROR(EAGAIN)) {
                 /* Immediately drain single IDR without reading the rest of the GOP. */
@@ -880,53 +1059,160 @@ int eb_scrubber_decode(EBScrubber *s, int mode, int64_t target_pts, int64_t keyf
         s->decoder_needs_seek = 1;
         if (!got_frame) {
             /* Fallback: decode first available frame if stream omitted KEY flags. */
-            ret = scrubber_seek_to(s, keyframe_pts);
+            ret = scrubber_seek_to(s, seek_ts);
             if (ret < 0) return ret;
             int fb_packets = 0;
             ret = receive_one_frame(s, s->frame, latest_serial, request_serial,
-                &fb_packets, AV_NOPTS_VALUE, 0, 0);
+                &fb_packets, AV_NOPTS_VALUE, 0, 0, NULL);
             if (ret < 0) return ret;
             avcodec_flush_buffers(s->codec);
             s->decoder_needs_seek = 1;
         }
-        *out_pts = s->frame->best_effort_timestamp != AV_NOPTS_VALUE
-            ? s->frame->best_effort_timestamp : keyframe_pts;
+        int64_t fpts = frame_pts(s->frame);
+        *out_pts = fpts != AV_NOPTS_VALUE ? fpts : keyframe_pts;
         return scale_frame_to_rgba(s, s->frame, rgba_out, capacity, 1);
     }
 
     /* Mode 1: Exact frame <= target_pts with 2-frame lookahead & intra-GOP forward stepping. */
-    s->codec->skip_frame = AVDISCARD_DEFAULT;
-    int can_step_forward = (!s->decoder_needs_seek &&
-        s->current_gop_kf_pts == keyframe_pts &&
-        s->last_decoded_pts != AV_NOPTS_VALUE &&
-        target_pts >= s->last_decoded_pts);
-
-    int have_prev = 0;
-    if (can_step_forward) {
-        if (target_pts == s->last_decoded_pts && s->prev_frame->data[0]) {
-            *out_pts = s->last_decoded_pts;
-            return scale_frame_to_rgba(s, s->prev_frame, rgba_out, capacity, 0);
-        }
-        if (s->prev_frame->data[0]) {
-            have_prev = 1;
-        }
-    } else {
-        int ret = scrubber_seek_to(s, keyframe_pts);
-        if (ret < 0) return ret;
-        s->current_gop_kf_pts = keyframe_pts;
-        s->decoder_needs_seek = 0;
-    }
-
     int64_t reorder_margin = (nominal_frame_ticks > 0 && nominal_frame_ticks <= INT64_MAX / 16)
         ? (nominal_frame_ticks * 16) : 0;
+
+    for (int pass = 0; pass < 2; pass++) {
+        int allow_nonref_skip = (pass == 0);
+        int used_nonref_skip = 0;
+        s->codec->skip_frame = AVDISCARD_DEFAULT;
+        int can_step_forward = (pass == 0 &&
+            !s->decoder_needs_seek &&
+            s->current_gop_kf_pts == keyframe_pts &&
+            s->last_decoded_pts != AV_NOPTS_VALUE &&
+            target_pts >= s->last_decoded_pts);
+
+        int have_prev = 0;
+        int64_t prev_pts = AV_NOPTS_VALUE;
+        if (can_step_forward) {
+            if (target_pts == s->last_decoded_pts && s->prev_frame->data[0]) {
+                *out_pts = s->last_decoded_pts;
+                return scale_frame_to_rgba(s, s->prev_frame, rgba_out, capacity, 0);
+            }
+            if (s->prev_frame->data[0]) {
+                have_prev = 1;
+                prev_pts = s->last_decoded_pts;
+            }
+        } else {
+            int ret = scrubber_seek_to(s, seek_ts);
+            if (ret < 0) return ret;
+            s->current_gop_kf_pts = keyframe_pts;
+            s->decoder_needs_seek = 0;
+        }
+
+        int packets_used = 0;
+        int frames_decoded = 0;
+        int retry_without_skip = 0;
+
+        for (;;) {
+            pre = scrubber_preempted(s, latest_serial, request_serial);
+            if (pre < 0) return pre;
+            if (frames_decoded >= EB_MAX_SCRUB_FRAMES) {
+                scrubber_invalidate(s);
+                return AVERROR(ERANGE);
+            }
+
+            int ret = 0;
+            if (s->has_pending) {
+                av_frame_unref(s->frame);
+                av_frame_move_ref(s->frame, s->pending_frame);
+                s->has_pending = 0;
+            } else {
+                ret = receive_one_frame(s, s->frame, latest_serial, request_serial,
+                    &packets_used, target_pts, reorder_margin, allow_nonref_skip,
+                    &used_nonref_skip);
+            }
+            if (ret == AVERROR_EOF) {
+                avcodec_flush_buffers(s->codec);
+                s->decoder_needs_seek = 1;
+                s->has_pending = 0;
+                if (allow_nonref_skip && used_nonref_skip &&
+                    (!have_prev ||
+                     (reorder_margin > 0 && target_pts > INT64_MIN + reorder_margin &&
+                      prev_pts < target_pts - reorder_margin))) {
+                    retry_without_skip = 1;
+                    break;
+                }
+                if (have_prev) {
+                    s->last_decoded_pts = prev_pts;
+                    *out_pts = prev_pts;
+                    return scale_frame_to_rgba(s, s->prev_frame, rgba_out, capacity, 0);
+                }
+                scrubber_invalidate(s);
+                return AVERROR_EOF;
+            }
+            if (ret < 0) {
+                scrubber_invalidate(s);
+                return ret;
+            }
+            frames_decoded++;
+
+            int64_t pts = frame_pts(s->frame);
+            if (pts == AV_NOPTS_VALUE) continue;
+
+            if (pts > target_pts) {
+                if (allow_nonref_skip && used_nonref_skip &&
+                    (!have_prev ||
+                     (reorder_margin > 0 && target_pts > INT64_MIN + reorder_margin &&
+                      prev_pts < target_pts - reorder_margin))) {
+                    retry_without_skip = 1;
+                    break;
+                }
+                if (have_prev) {
+                    /* Retain s->frame as lookahead pending_frame for zero-seek +1 stepping. */
+                    av_frame_unref(s->pending_frame);
+                    av_frame_move_ref(s->pending_frame, s->frame);
+                    s->has_pending = 1;
+                    s->last_decoded_pts = prev_pts;
+                    *out_pts = prev_pts;
+                    return scale_frame_to_rgba(s, s->prev_frame, rgba_out, capacity, 0);
+                } else {
+                    /* target_pts < first_pts: clamp to first available frame. */
+                    av_frame_unref(s->prev_frame);
+                    av_frame_move_ref(s->prev_frame, s->frame);
+                    s->last_decoded_pts = pts;
+                    *out_pts = pts;
+                    return scale_frame_to_rgba(s, s->prev_frame, rgba_out, capacity, 0);
+                }
+            }
+
+            av_frame_unref(s->prev_frame);
+            av_frame_move_ref(s->prev_frame, s->frame);
+            have_prev = 1;
+            prev_pts = pts;
+            s->last_decoded_pts = pts;
+            if (pts == target_pts) {
+                *out_pts = pts;
+                return scale_frame_to_rgba(s, s->prev_frame, rgba_out, capacity, 0);
+            }
+        }
+        if (!retry_without_skip) break;
+    }
+    scrubber_invalidate(s);
+    return AVERROR_EOF;
+}
+
+int eb_scrubber_step_next(EBScrubber *s, int64_t expected_pts,
+    const _Atomic uint64_t *latest_serial, uint64_t request_serial,
+    uint8_t *rgba_out, size_t capacity, int64_t *out_pts) {
+    if (!s || !rgba_out || !out_pts) return AVERROR(EINVAL);
+    if (s->decoder_needs_seek || s->last_decoded_pts != expected_pts) return AVERROR(EINVAL);
+    int pre = scrubber_preempted(s, latest_serial, request_serial);
+    if (pre < 0) return pre;
+
+    s->codec->skip_frame = AVDISCARD_DEFAULT;
     int packets_used = 0;
     int frames_decoded = 0;
-
     for (;;) {
-        pre = scrubber_preempted(s, latest_serial, request_serial);
-        if (pre < 0) return pre;
-        if (frames_decoded >= EB_MAX_SCRUB_FRAMES) return AVERROR(ERANGE);
-
+        if (frames_decoded >= EB_MAX_SCRUB_FRAMES) {
+            scrubber_invalidate(s);
+            return AVERROR(ERANGE);
+        }
         int ret = 0;
         if (s->has_pending) {
             av_frame_unref(s->frame);
@@ -934,110 +1220,68 @@ int eb_scrubber_decode(EBScrubber *s, int mode, int64_t target_pts, int64_t keyf
             s->has_pending = 0;
         } else {
             ret = receive_one_frame(s, s->frame, latest_serial, request_serial,
-                &packets_used, target_pts, reorder_margin, 1);
-        }
-        if (ret == AVERROR_EOF) {
-            if (have_prev) {
-                s->last_decoded_pts = s->prev_frame->best_effort_timestamp;
-                *out_pts = s->last_decoded_pts;
-                return scale_frame_to_rgba(s, s->prev_frame, rgba_out, capacity, 0);
+                &packets_used, AV_NOPTS_VALUE, 0, 0, NULL);
+            if (ret == AVERROR_EOF) {
+                avcodec_flush_buffers(s->codec);
+                scrubber_invalidate(s);
+                return AVERROR_EOF;
             }
-            return AVERROR_EOF;
+            if (ret < 0) {
+                scrubber_invalidate(s);
+                return ret;
+            }
         }
-        if (ret < 0) return ret;
         frames_decoded++;
-
-        int64_t pts = s->frame->best_effort_timestamp;
-        if (pts == AV_NOPTS_VALUE) pts = s->frame->pts;
+        int64_t pts = frame_pts(s->frame);
         if (pts == AV_NOPTS_VALUE) continue;
-
-        if (pts > target_pts) {
-            if (have_prev) {
-                /* Retain s->frame as lookahead pending_frame for zero-seek +1 stepping. */
-                av_frame_unref(s->pending_frame);
-                av_frame_move_ref(s->pending_frame, s->frame);
-                s->has_pending = 1;
-                s->last_decoded_pts = s->prev_frame->best_effort_timestamp;
-                *out_pts = s->last_decoded_pts;
-                return scale_frame_to_rgba(s, s->prev_frame, rgba_out, capacity, 0);
-            } else {
-                /* target_pts < first_pts: clamp to first available frame. */
-                av_frame_unref(s->prev_frame);
-                av_frame_move_ref(s->prev_frame, s->frame);
-                s->last_decoded_pts = pts;
-                *out_pts = pts;
-                return scale_frame_to_rgba(s, s->prev_frame, rgba_out, capacity, 0);
-            }
-        }
-
         av_frame_unref(s->prev_frame);
         av_frame_move_ref(s->prev_frame, s->frame);
-        have_prev = 1;
         s->last_decoded_pts = pts;
-        if (pts == target_pts) {
-            *out_pts = pts;
-            return scale_frame_to_rgba(s, s->prev_frame, rgba_out, capacity, 0);
-        }
+        *out_pts = pts;
+        return scale_frame_to_rgba(s, s->prev_frame, rgba_out, capacity, 0);
     }
-}
-
-int eb_scrubber_step_next(EBScrubber *s, const _Atomic uint64_t *latest_serial,
-    uint64_t request_serial, uint8_t *rgba_out, size_t capacity, int64_t *out_pts) {
-    if (!s || !rgba_out || !out_pts) return AVERROR(EINVAL);
-    if (s->decoder_needs_seek) return AVERROR(EINVAL);
-    int pre = scrubber_preempted(s, latest_serial, request_serial);
-    if (pre < 0) return pre;
-
-    s->codec->skip_frame = AVDISCARD_DEFAULT;
-    int ret = 0;
-    if (s->has_pending) {
-        av_frame_unref(s->frame);
-        av_frame_move_ref(s->frame, s->pending_frame);
-        s->has_pending = 0;
-    } else {
-        int packets_used = 0;
-        ret = receive_one_frame(s, s->frame, latest_serial, request_serial,
-            &packets_used, AV_NOPTS_VALUE, 0, 0);
-        if (ret < 0) return ret;
-    }
-    int64_t pts = s->frame->best_effort_timestamp;
-    if (pts == AV_NOPTS_VALUE) pts = s->frame->pts;
-    av_frame_unref(s->prev_frame);
-    av_frame_move_ref(s->prev_frame, s->frame);
-    s->last_decoded_pts = pts;
-    *out_pts = pts;
-    return scale_frame_to_rgba(s, s->prev_frame, rgba_out, capacity, 0);
 }
 
 int eb_scrubber_step_prev(EBScrubber *s, int64_t current_pts, int64_t prev_keyframe_pts,
-    const _Atomic uint64_t *latest_serial, uint64_t request_serial,
+    int64_t prev_keyframe_dts, const _Atomic uint64_t *latest_serial, uint64_t request_serial,
     uint8_t *rgba_out, size_t capacity, int64_t *out_pts) {
     if (!s || !rgba_out || !out_pts) return AVERROR(EINVAL);
     int pre = scrubber_preempted(s, latest_serial, request_serial);
     if (pre < 0) return pre;
 
-    int ret = scrubber_seek_to(s, prev_keyframe_pts);
+    int ret = scrubber_seek_to(s, effective_seek_ts(prev_keyframe_pts, prev_keyframe_dts));
     if (ret < 0) return ret;
     s->codec->skip_frame = AVDISCARD_DEFAULT;
     s->current_gop_kf_pts = prev_keyframe_pts;
     s->decoder_needs_seek = 0;
 
     int have_prev = 0;
+    int64_t prev_pts = AV_NOPTS_VALUE;
     int packets_used = 0;
     int frames_decoded = 0;
     for (;;) {
         pre = scrubber_preempted(s, latest_serial, request_serial);
         if (pre < 0) return pre;
-        if (frames_decoded >= EB_MAX_SCRUB_FRAMES) return AVERROR(ERANGE);
+        if (frames_decoded >= EB_MAX_SCRUB_FRAMES) {
+            scrubber_invalidate(s);
+            return AVERROR(ERANGE);
+        }
 
         ret = receive_one_frame(s, s->frame, latest_serial, request_serial,
-            &packets_used, AV_NOPTS_VALUE, 0, 0);
-        if (ret == AVERROR_EOF) break;
-        if (ret < 0) return ret;
+            &packets_used, AV_NOPTS_VALUE, 0, 0, NULL);
+        if (ret == AVERROR_EOF) {
+            avcodec_flush_buffers(s->codec);
+            s->decoder_needs_seek = 1;
+            s->has_pending = 0;
+            break;
+        }
+        if (ret < 0) {
+            scrubber_invalidate(s);
+            return ret;
+        }
         frames_decoded++;
 
-        int64_t pts = s->frame->best_effort_timestamp;
-        if (pts == AV_NOPTS_VALUE) pts = s->frame->pts;
+        int64_t pts = frame_pts(s->frame);
         if (pts == AV_NOPTS_VALUE) continue;
 
         if (pts >= current_pts) {
@@ -1045,8 +1289,8 @@ int eb_scrubber_step_prev(EBScrubber *s, int64_t current_pts, int64_t prev_keyfr
                 av_frame_unref(s->pending_frame);
                 av_frame_move_ref(s->pending_frame, s->frame);
                 s->has_pending = 1;
-                s->last_decoded_pts = s->prev_frame->best_effort_timestamp;
-                *out_pts = s->last_decoded_pts;
+                s->last_decoded_pts = prev_pts;
+                *out_pts = prev_pts;
                 return scale_frame_to_rgba(s, s->prev_frame, rgba_out, capacity, 0);
             } else {
                 /* Already at earliest decodable frame. */
@@ -1060,12 +1304,14 @@ int eb_scrubber_step_prev(EBScrubber *s, int64_t current_pts, int64_t prev_keyfr
         av_frame_unref(s->prev_frame);
         av_frame_move_ref(s->prev_frame, s->frame);
         have_prev = 1;
+        prev_pts = pts;
     }
 
     if (have_prev) {
-        s->last_decoded_pts = s->prev_frame->best_effort_timestamp;
-        *out_pts = s->last_decoded_pts;
+        s->last_decoded_pts = prev_pts;
+        *out_pts = prev_pts;
         return scale_frame_to_rgba(s, s->prev_frame, rgba_out, capacity, 0);
     }
+    scrubber_invalidate(s);
     return AVERROR_EOF;
 }

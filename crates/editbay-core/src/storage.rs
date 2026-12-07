@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 const RECOVERY_SCHEMA: u32 = 1;
 pub const MAX_DOCUMENT_BYTES: u64 = 64 * 1024 * 1024;
-const ARCHIVE_MEDIA: &str = ".editbay-media";
+pub(crate) const ARCHIVE_MEDIA: &str = ".editbay-media";
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -76,34 +76,85 @@ pub fn load_bounded(path: impl AsRef<Path>, bytes: u64) -> Result<Project> {
         )));
     }
     let mut project: Project = serde_json::from_slice(&data)?;
+    if project.clip_marks.len() > crate::MAX_CLIP_MARKS {
+        return Err(Error::Invalid(format!(
+            "project clip_marks exceed maximum {}",
+            crate::MAX_CLIP_MARKS
+        )));
+    }
     let root = fs::canonicalize(parent(path))?;
+    let mut checked_archive_dir = false;
     for asset in &mut project.assets {
         if asset.path.starts_with(ARCHIVE_MEDIA) {
-            if asset.path.components().count() != 2
-                || !asset
-                    .path
-                    .components()
-                    .all(|part| matches!(part, std::path::Component::Normal(_)))
-            {
-                return Err(Error::Invalid("archive asset path is unsafe".into()));
-            }
-            asset.path = root.join(&asset.path);
+            asset.path = resolve_archive_media_entry(
+                &root,
+                &asset.path,
+                "archive asset path is unsafe",
+                &mut checked_archive_dir,
+            )?;
         }
     }
     for mark in &mut project.clip_marks {
         if mark.source_path.starts_with(ARCHIVE_MEDIA) {
-            if mark.source_path.components().count() != 2
-                || !mark
-                    .source_path
-                    .components()
-                    .all(|part| matches!(part, std::path::Component::Normal(_)))
-            {
-                return Err(Error::Invalid("archive clip mark path is unsafe".into()));
-            }
-            mark.source_path = root.join(&mark.source_path);
+            mark.source_path = resolve_archive_media_entry(
+                &root,
+                &mark.source_path,
+                "archive clip mark path is unsafe",
+                &mut checked_archive_dir,
+            )?;
         }
     }
     project.migrate()
+}
+
+fn exact_archive_media_filename(path: &Path) -> Option<&std::ffi::OsStr> {
+    let mut parts = path.components();
+    let (Some(std::path::Component::Normal(dir)), Some(std::path::Component::Normal(file)), None) =
+        (parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if dir != ARCHIVE_MEDIA {
+        return None;
+    }
+    if path.as_os_str() != Path::new(ARCHIVE_MEDIA).join(file).as_os_str() {
+        return None;
+    }
+    Some(file)
+}
+
+fn resolve_archive_media_entry(
+    root: &Path,
+    relative: &Path,
+    err_msg: &str,
+    checked_archive_dir: &mut bool,
+) -> Result<PathBuf> {
+    let file =
+        exact_archive_media_filename(relative).ok_or_else(|| Error::Invalid(err_msg.into()))?;
+    let media_dir = root.join(ARCHIVE_MEDIA);
+    if !*checked_archive_dir {
+        match fs::symlink_metadata(&media_dir) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(Error::Invalid(err_msg.into()));
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+        *checked_archive_dir = true;
+    }
+    let joined = media_dir.join(file);
+    match fs::symlink_metadata(&joined) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(Error::Invalid(err_msg.into()));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    Ok(joined)
 }
 
 pub fn save(project: &Project, path: impl AsRef<Path>) -> Result<()> {
@@ -151,16 +202,14 @@ fn write_project(
     let mut stored = project.clone();
     for asset in &mut stored.assets {
         if let Ok(relative) = asset.path.strip_prefix(&root)
-            && relative.starts_with(ARCHIVE_MEDIA)
-            && relative.components().count() == 2
+            && exact_archive_media_filename(relative).is_some()
         {
             asset.path = relative.to_owned();
         }
     }
     for mark in &mut stored.clip_marks {
         if let Ok(relative) = mark.source_path.strip_prefix(&root)
-            && relative.starts_with(ARCHIVE_MEDIA)
-            && relative.components().count() == 2
+            && exact_archive_media_filename(relative).is_some()
         {
             mark.source_path = relative.to_owned();
         }
@@ -176,14 +225,27 @@ fn write_project(
 /// Originals are read only, and the project is published last after media sync.
 pub fn archive_project(project: &Project, destination: impl AsRef<Path>) -> Result<PathBuf> {
     project.validate()?;
-    if project
-        .clip_marks
-        .iter()
-        .any(|mark| mark.source_id.is_none())
-    {
-        return Err(Error::Invalid(
-            "archive requires clip marks to reference ingested project sources".into(),
-        ));
+    for mark in &project.clip_marks {
+        let Some(source_id) = mark.source_id else {
+            return Err(Error::Invalid(
+                "archive requires clip marks to reference ingested project sources".into(),
+            ));
+        };
+        let source = project
+            .sources
+            .iter()
+            .find(|source| source.id == source_id)
+            .ok_or_else(|| Error::Invalid("archive clip mark source is absent".into()))?;
+        let asset = project
+            .assets
+            .iter()
+            .find(|asset| asset.id == source.asset)
+            .ok_or_else(|| Error::Invalid("archive clip mark asset is absent".into()))?;
+        if mark.source_path != asset.path {
+            return Err(Error::Invalid(
+                "archive clip mark source_path does not match referenced source asset".into(),
+            ));
+        }
     }
     let destination = destination.as_ref();
     create_parents(destination)?;

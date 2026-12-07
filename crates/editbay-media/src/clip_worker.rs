@@ -149,6 +149,26 @@ fn write_event(
     header: &WorkerEventHeader,
     pixels: Option<&[u8]>,
 ) -> std::io::Result<()> {
+    if let Some(rgba) = pixels {
+        if rgba.len() > MAX_PIXEL_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "worker RGBA payload exceeds budget",
+            ));
+        }
+        if let WorkerEventHeader::Frame { width, height, .. } = header {
+            let expected = usize::try_from(*width)
+                .ok()
+                .and_then(|w| usize::try_from(*height).ok().and_then(|h| w.checked_mul(h)))
+                .and_then(|px| px.checked_mul(4));
+            if *width == 0 || *height == 0 || expected != Some(rgba.len()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "worker RGBA payload size mismatches dimensions",
+                ));
+            }
+        }
+    }
     let hdr_bytes = serde_json::to_vec(header).map_err(std::io::Error::other)?;
     if hdr_bytes.len() > MAX_HEADER_BYTES {
         return Err(std::io::Error::new(
@@ -165,12 +185,6 @@ fn write_event(
     writer.write_all(&(hdr_bytes.len() as u32).to_le_bytes())?;
     writer.write_all(&hdr_bytes)?;
     if let Some(rgba) = pixels {
-        if rgba.len() > MAX_PIXEL_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "worker RGBA payload exceeds budget",
-            ));
-        }
         writer.write_all(&(rgba.len() as u32).to_le_bytes())?;
         writer.write_all(rgba)?;
     }
@@ -212,14 +226,22 @@ fn read_event(reader: &mut impl Read) -> std::io::Result<Option<WorkerEvent>> {
                 cache_warning,
                 elapsed_ms,
             },
-        ) => Ok(Some(WorkerEvent::Opened {
-            index,
-            preview_width,
-            preview_height,
-            cache_hit,
-            cache_warning,
-            elapsed_ms,
-        })),
+        ) => {
+            index.validate().map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("worker returned invalid SeekIndex: {e}"),
+                )
+            })?;
+            Ok(Some(WorkerEvent::Opened {
+                index,
+                preview_width,
+                preview_height,
+                cache_hit,
+                cache_warning,
+                elapsed_ms,
+            }))
+        }
         (
             TAG_EVENT_JSON,
             WorkerEventHeader::Error {
@@ -247,10 +269,14 @@ fn read_event(reader: &mut impl Read) -> std::io::Result<Option<WorkerEvent>> {
             let mut pix_len_buf = [0u8; 4];
             reader.read_exact(&mut pix_len_buf)?;
             let pix_len = u32::from_le_bytes(pix_len_buf) as usize;
-            if pix_len > MAX_PIXEL_BYTES {
+            let expected = usize::try_from(width)
+                .ok()
+                .and_then(|w| usize::try_from(height).ok().and_then(|h| w.checked_mul(h)))
+                .and_then(|px| px.checked_mul(4));
+            if width == 0 || height == 0 || expected != Some(pix_len) || pix_len > MAX_PIXEL_BYTES {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
-                    "worker RGBA length invalid",
+                    "worker RGBA dimensions or length invalid",
                 ));
             }
             let mut rgba = vec![0u8; pix_len];
@@ -283,11 +309,13 @@ enum DecodeWork {
     },
     Scrub {
         serial: u64,
+        work_gen: u64,
         target_pts: i64,
         exact: bool,
     },
     Step {
         serial: u64,
+        work_gen: u64,
         forward: bool,
         current_pts: i64,
     },
@@ -301,8 +329,9 @@ struct MailboxState {
 
 /// Entrypoint for `editbay --clip-worker`: two-thread control/decode loop over private stdio.
 pub fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    crate::ffi::worker_limits()?;
     let cancel = Cancellation::new()?;
-    let latest_serial = Arc::new(AtomicU64::new(0));
+    let latest_gen = Arc::new(AtomicU64::new(0));
     let mailbox = Arc::new((
         Mutex::new(MailboxState {
             pending_open: None,
@@ -313,11 +342,11 @@ pub fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
     ));
 
     let ctrl_cancel = cancel.clone();
-    let ctrl_serial = latest_serial.clone();
+    let ctrl_gen = latest_gen.clone();
     let ctrl_mailbox = mailbox.clone();
 
-    // Dedicated stdin control thread: updates preemption atomic and single-slot scrub mailbox immediately.
-    let control = std::thread::Builder::new()
+    // Dedicated stdin control thread: updates monotonic preemption generation and single-slot mailbox.
+    let _control = std::thread::Builder::new()
         .name("editbay-clip-ctrl".into())
         .spawn(move || {
             let mut stdin = BufReader::new(std::io::stdin().lock());
@@ -330,6 +359,7 @@ pub fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
                         max_width,
                         max_height,
                     })) => {
+                        ctrl_gen.fetch_add(1, Ordering::AcqRel);
                         let (lock, cv) = &*ctrl_mailbox;
                         if let Ok(mut state) = lock.lock() {
                             state.pending_open = Some(DecodeWork::Open {
@@ -348,11 +378,12 @@ pub fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
                         target_pts,
                         exact,
                     })) => {
-                        ctrl_serial.store(serial, Ordering::Release);
+                        let work_gen = ctrl_gen.fetch_add(1, Ordering::AcqRel) + 1;
                         let (lock, cv) = &*ctrl_mailbox;
                         if let Ok(mut state) = lock.lock() {
                             state.pending_scrub = Some(DecodeWork::Scrub {
                                 serial,
+                                work_gen,
                                 target_pts,
                                 exact,
                             });
@@ -364,11 +395,12 @@ pub fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
                         forward,
                         current_pts,
                     })) => {
-                        ctrl_serial.store(serial, Ordering::Release);
+                        let work_gen = ctrl_gen.fetch_add(1, Ordering::AcqRel) + 1;
                         let (lock, cv) = &*ctrl_mailbox;
                         if let Ok(mut state) = lock.lock() {
                             state.pending_scrub = Some(DecodeWork::Step {
                                 serial,
+                                work_gen,
                                 forward,
                                 current_pts,
                             });
@@ -376,6 +408,7 @@ pub fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                     Ok(Some(WorkerCommand::Cancel)) => {
+                        ctrl_gen.fetch_add(1, Ordering::AcqRel);
                         ctrl_cancel.cancel();
                         let (lock, cv) = &*ctrl_mailbox;
                         if let Ok(mut state) = lock.lock() {
@@ -385,6 +418,7 @@ pub fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
                         break;
                     }
                     Ok(Some(WorkerCommand::Shutdown)) | Ok(None) | Err(_) => {
+                        ctrl_gen.fetch_add(1, Ordering::AcqRel);
                         ctrl_cancel.cancel();
                         let (lock, cv) = &*ctrl_mailbox;
                         if let Ok(mut state) = lock.lock() {
@@ -467,7 +501,7 @@ pub fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
                         max_width,
                         max_height,
                         cancel.clone(),
-                        latest_serial.clone(),
+                        latest_gen.clone(),
                     )?;
                     Ok((s, loaded.cache_hit, loaded.cache_warning, loaded.elapsed_ms))
                 })();
@@ -481,7 +515,7 @@ pub fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
                         let (pw, ph) = s.preview_size();
                         let index = Box::new(s.index().clone());
                         scrubber = Some(s);
-                        if write_event(
+                        if let Err(err) = write_event(
                             &mut *out,
                             &WorkerEventHeader::Opened {
                                 index,
@@ -492,9 +526,18 @@ pub fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
                                 elapsed_ms,
                             },
                             None,
-                        )
-                        .is_err()
-                        {
+                        ) {
+                            if err.kind() == std::io::ErrorKind::InvalidData {
+                                let _ = write_event(
+                                    &mut *out,
+                                    &WorkerEventHeader::Error {
+                                        serial: None,
+                                        message: err.to_string(),
+                                        cancelled: false,
+                                    },
+                                    None,
+                                );
+                            }
                             break;
                         }
                     }
@@ -517,10 +560,11 @@ pub fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
             }
             DecodeWork::Scrub {
                 serial,
+                work_gen,
                 target_pts,
                 exact,
             } => {
-                if latest_serial.load(Ordering::Acquire) != serial {
+                if latest_gen.load(Ordering::Acquire) != work_gen {
                     continue;
                 }
                 let Some(s) = scrubber.as_mut() else {
@@ -538,14 +582,17 @@ pub fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
                     continue;
                 };
                 let res = if exact {
-                    s.scrub_exact(target_pts, serial)
+                    s.scrub_exact(target_pts, work_gen)
                 } else {
-                    s.scrub_keyframe(target_pts, serial)
+                    s.scrub_keyframe(target_pts, work_gen)
                 };
                 match res {
                     Ok(frame) => {
+                        if latest_gen.load(Ordering::Acquire) != work_gen {
+                            continue;
+                        }
                         if let Ok(mut out) = stdout.lock()
-                            && write_event(
+                            && let Err(err) = write_event(
                                 &mut *out,
                                 &WorkerEventHeader::Frame {
                                     serial,
@@ -558,8 +605,19 @@ pub fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
                                 },
                                 Some(&frame.rgba),
                             )
-                            .is_err()
                         {
+                            if err.kind() == std::io::ErrorKind::InvalidData {
+                                let _ = write_event(
+                                    &mut *out,
+                                    &WorkerEventHeader::Error {
+                                        serial: Some(serial),
+                                        message: err.to_string(),
+                                        cancelled: false,
+                                    },
+                                    None,
+                                );
+                                continue;
+                            }
                             break;
                         }
                     }
@@ -585,24 +643,28 @@ pub fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
             }
             DecodeWork::Step {
                 serial,
+                work_gen,
                 forward,
                 current_pts,
             } => {
-                if latest_serial.load(Ordering::Acquire) != serial {
+                if latest_gen.load(Ordering::Acquire) != work_gen {
                     continue;
                 }
                 let Some(s) = scrubber.as_mut() else {
                     continue;
                 };
                 let res = if forward {
-                    s.step_next(current_pts, serial)
+                    s.step_next(current_pts, work_gen)
                 } else {
-                    s.step_prev(current_pts, serial)
+                    s.step_prev(current_pts, work_gen)
                 };
                 match res {
                     Ok(frame) => {
+                        if latest_gen.load(Ordering::Acquire) != work_gen {
+                            continue;
+                        }
                         if let Ok(mut out) = stdout.lock()
-                            && write_event(
+                            && let Err(err) = write_event(
                                 &mut *out,
                                 &WorkerEventHeader::Frame {
                                     serial,
@@ -615,8 +677,19 @@ pub fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
                                 },
                                 Some(&frame.rgba),
                             )
-                            .is_err()
                         {
+                            if err.kind() == std::io::ErrorKind::InvalidData {
+                                let _ = write_event(
+                                    &mut *out,
+                                    &WorkerEventHeader::Error {
+                                        serial: Some(serial),
+                                        message: err.to_string(),
+                                        cancelled: false,
+                                    },
+                                    None,
+                                );
+                                continue;
+                            }
                             break;
                         }
                     }
@@ -643,7 +716,8 @@ pub fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    let _ = control.join();
+    // Do not join `_control` while it may be blocked reading stdin; process exit closes pipes cleanly.
+    drop(stdout);
     Ok(())
 }
 
@@ -651,12 +725,13 @@ pub fn serve() -> std::result::Result<(), Box<dyn std::error::Error>> {
 pub struct ClipWorker {
     child: Option<Child>,
     cmd_tx: Option<mpsc::SyncSender<WorkerCommand>>,
-    events_rx: mpsc::Receiver<std::result::Result<WorkerEvent, String>>,
+    events_rx: Option<mpsc::Receiver<std::result::Result<WorkerEvent, String>>>,
     stderr_tail: Arc<Mutex<VecDeque<u8>>>,
     writer_thread: Option<JoinHandle<()>>,
     reader_thread: Option<JoinHandle<()>>,
     stderr_thread: Option<JoinHandle<()>>,
     cancelled_at: Option<Instant>,
+    killed: bool,
 }
 
 impl ClipWorker {
@@ -668,22 +743,28 @@ impl ClipWorker {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()?;
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| Error::Invalid("clip worker missing stdin".into()))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| Error::Invalid("clip worker missing stdout".into()))?;
-        let mut stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| Error::Invalid("clip worker missing stderr".into()))?;
+
+        let cleanup_child = |c: &mut Child| {
+            let _ = c.kill();
+            let _ = c.wait();
+        };
+
+        let Some(stdin) = child.stdin.take() else {
+            cleanup_child(&mut child);
+            return Err(Error::Invalid("clip worker missing stdin".into()));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            cleanup_child(&mut child);
+            return Err(Error::Invalid("clip worker missing stdout".into()));
+        };
+        let Some(mut stderr) = child.stderr.take() else {
+            cleanup_child(&mut child);
+            return Err(Error::Invalid("clip worker missing stderr".into()));
+        };
 
         let stderr_tail = Arc::new(Mutex::new(VecDeque::new()));
         let tail_clone = stderr_tail.clone();
-        let stderr_thread = std::thread::Builder::new()
+        let stderr_thread = match std::thread::Builder::new()
             .name("editbay-clip-stderr".into())
             .spawn(move || {
                 let mut buf = [0u8; 2048];
@@ -698,10 +779,16 @@ impl ClipWorker {
                         }
                     }
                 }
-            })?;
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                cleanup_child(&mut child);
+                return Err(err.into());
+            }
+        };
 
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<WorkerCommand>(32);
-        let writer_thread = std::thread::Builder::new()
+        let writer_thread = match std::thread::Builder::new()
             .name("editbay-clip-stdin".into())
             .spawn(move || {
                 let mut writer = BufWriter::new(stdin);
@@ -711,10 +798,18 @@ impl ClipWorker {
                         break;
                     }
                 }
-            })?;
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                drop(cmd_tx);
+                cleanup_child(&mut child);
+                let _ = stderr_thread.join();
+                return Err(err.into());
+            }
+        };
 
         let (events_tx, events_rx) = mpsc::sync_channel(16);
-        let reader_thread = std::thread::Builder::new()
+        let reader_thread = match std::thread::Builder::new()
             .name("editbay-clip-stdout".into())
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
@@ -741,17 +836,28 @@ impl ClipWorker {
                 if let Some(w) = &wake {
                     w();
                 }
-            })?;
+            }) {
+            Ok(handle) => handle,
+            Err(err) => {
+                drop(cmd_tx);
+                drop(events_rx);
+                cleanup_child(&mut child);
+                let _ = writer_thread.join();
+                let _ = stderr_thread.join();
+                return Err(err.into());
+            }
+        };
 
         Ok(Self {
             child: Some(child),
             cmd_tx: Some(cmd_tx),
-            events_rx,
+            events_rx: Some(events_rx),
             stderr_tail,
             writer_thread: Some(writer_thread),
             reader_thread: Some(reader_thread),
             stderr_thread: Some(stderr_thread),
             cancelled_at: None,
+            killed: false,
         })
     }
 
@@ -774,7 +880,10 @@ impl ClipWorker {
     pub fn try_recv(
         &self,
     ) -> std::result::Result<std::result::Result<WorkerEvent, String>, mpsc::TryRecvError> {
-        self.events_rx.try_recv()
+        match self.events_rx.as_ref() {
+            Some(rx) => rx.try_recv(),
+            None => Err(mpsc::TryRecvError::Disconnected),
+        }
     }
 
     /// Wait up to `timeout` for the next worker event (for tests / CLI helpers).
@@ -782,7 +891,10 @@ impl ClipWorker {
         &self,
         timeout: Duration,
     ) -> std::result::Result<std::result::Result<WorkerEvent, String>, mpsc::RecvTimeoutError> {
-        self.events_rx.recv_timeout(timeout)
+        match self.events_rx.as_ref() {
+            Some(rx) => rx.recv_timeout(timeout),
+            None => Err(mpsc::RecvTimeoutError::Disconnected),
+        }
     }
 
     /// Return bounded diagnostic stderr captured from the child.
@@ -808,8 +920,19 @@ impl ClipWorker {
         }
     }
 
-    /// Non-blocking poll for retirement; kills and spawns off-thread reap if cancel deadline elapsed.
+    /// Retire this worker: drop unread events receiver (preventing reader_thread backpressure
+    /// deadlock) and start cooperative cancellation + 2-second SIGKILL escalation timer.
+    pub fn retire(&mut self) {
+        self.events_rx = None;
+        self.request_cancel();
+    }
+
+    /// Non-blocking poll for retirement; escalates to SIGKILL after 2s and reaps via `try_wait`.
     pub fn poll_retired(&mut self) -> bool {
+        self.events_rx = None;
+        if self.child.is_some() && self.cancelled_at.is_none() {
+            self.request_cancel();
+        }
         if let Some(child) = self.child.as_mut() {
             match child.try_wait() {
                 Ok(Some(_)) => {
@@ -817,16 +940,23 @@ impl ClipWorker {
                     self.cmd_tx = None;
                 }
                 Ok(None) => {
-                    if self
-                        .cancelled_at
-                        .is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
+                    if !self.killed
+                        && self
+                            .cancelled_at
+                            .is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
                     {
-                        self.kill_async();
+                        let _ = child.kill();
+                        self.killed = true;
                     }
                     return false;
                 }
                 Err(_) => {
-                    self.kill_async();
+                    if !self.killed {
+                        let _ = child.kill();
+                        self.killed = true;
+                    }
+                    self.child = None;
+                    self.cmd_tx = None;
                 }
             }
         } else {
@@ -856,15 +986,28 @@ impl ClipWorker {
         self.child.is_none() && writer_done && reader_done && stderr_done
     }
 
-    fn kill_async(&mut self) {
+    fn kill_and_reap_on_drop(&mut self) {
+        self.events_rx = None;
         self.cmd_tx = None;
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
-            let _ = std::thread::Builder::new()
+            let slot = Arc::new(Mutex::new(Some(child)));
+            let slot_bg = slot.clone();
+            if std::thread::Builder::new()
                 .name("editbay-clip-reap".into())
                 .spawn(move || {
-                    let _ = child.wait();
-                });
+                    if let Ok(mut guard) = slot_bg.lock()
+                        && let Some(mut c) = guard.take()
+                    {
+                        let _ = c.wait();
+                    }
+                })
+                .is_err()
+                && let Ok(mut guard) = slot.lock()
+                && let Some(mut c) = guard.take()
+            {
+                let _ = c.wait();
+            }
         }
     }
 }
@@ -874,6 +1017,6 @@ impl Drop for ClipWorker {
         if let Some(tx) = self.cmd_tx.take() {
             let _ = tx.try_send(WorkerCommand::Shutdown);
         }
-        self.kill_async();
+        self.kill_and_reap_on_drop();
     }
 }

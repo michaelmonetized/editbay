@@ -4,8 +4,8 @@
 use crate::{Error, Result};
 use rustix::{
     fs::{
-        AtFlags, CWD, FileType, Mode, OFlags, RenameFlags, fstat, linkat, mkdirat, openat,
-        renameat, renameat_with, statat, unlinkat,
+        AtFlags, CWD, FileType, Mode, OFlags, RenameFlags, fchmod, fstat, fsync, linkat, mkdirat,
+        openat, renameat, renameat_with, statat, unlinkat,
     },
     io::Errno,
 };
@@ -13,7 +13,7 @@ use std::{
     fs::File,
     os::{
         fd::{AsRawFd, OwnedFd},
-        unix::fs::PermissionsExt,
+        unix::{ffi::OsStrExt, fs::DirBuilderExt},
     },
     path::{Component, Path, PathBuf},
 };
@@ -28,14 +28,32 @@ fn map_errno(errno: Errno, context: &str, path: Option<&Path>) -> Error {
 }
 
 pub(crate) fn validate_entry_name(name: &str) -> Result<()> {
-    let path = Path::new(name);
-    let mut parts = path.components();
-    match (parts.next(), parts.next()) {
-        (Some(Component::Normal(_)), None) if !name.is_empty() && !name.contains('\0') => Ok(()),
-        _ => Err(Error::Invalid(format!(
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(Error::Invalid(format!(
             "unsafe directory entry name: {name:?}"
-        ))),
+        )));
     }
+    Ok(())
+}
+
+fn sanitize_dir_path(path: &Path) -> Result<PathBuf> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() {
+        return Err(Error::Invalid("directory path must not be empty".into()));
+    }
+    let mut end = bytes.len();
+    while end > 1 && bytes[end - 1] == b'/' {
+        end -= 1;
+    }
+    let trimmed = Path::new(std::ffi::OsStr::from_bytes(&bytes[..end]));
+    if matches!(trimmed.components().next_back(), Some(Component::CurDir)) && bytes[..end] != *b"."
+    {
+        return Err(Error::Invalid(format!(
+            "directory path cannot end with '/.' : {}",
+            path.display()
+        )));
+    }
+    Ok(trimmed.to_path_buf())
 }
 
 /// A directory pinned via an `O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` descriptor.
@@ -47,49 +65,72 @@ pub struct PinnedDir {
 impl PinnedDir {
     /// Open an existing directory without following a final symlink.
     pub fn open_existing(path: &Path) -> Result<Self> {
+        let clean = sanitize_dir_path(path)?;
         let fd = openat(
             CWD,
-            path,
+            &clean,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
             Mode::empty(),
         )
-        .map_err(|e| map_errno(e, "open directory", Some(path)))?;
-        let st = fstat(&fd).map_err(|e| map_errno(e, "stat directory", Some(path)))?;
+        .map_err(|e| map_errno(e, "open directory", Some(&clean)))?;
+        let st = fstat(&fd).map_err(|e| map_errno(e, "stat directory", Some(&clean)))?;
         if FileType::from_raw_mode(st.st_mode) != FileType::Directory {
             return Err(Error::Invalid(format!(
                 "path is not a directory: {}",
-                path.display()
+                clean.display()
             )));
         }
-        Ok(Self {
-            fd,
-            path: path.to_path_buf(),
-        })
+        Ok(Self { fd, path: clean })
     }
 
     /// Create missing directories and pin the final leaf without following a final symlink.
-    /// When `check_owner` is true, verifies the leaf directory is owned by the effective UID.
+    /// When `check_owner` is true, verifies the leaf directory is owned by the effective UID
+    /// and is not group- or world-writable.
     pub fn open_or_create(path: &Path, mode: u32, check_owner: bool) -> Result<Self> {
-        if !path.exists() {
-            std::fs::create_dir_all(path).map_err(|e| {
-                if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
-                    Error::DiskFull(format!("create directory {}: {e}", path.display()))
-                } else {
-                    Error::Io(e)
-                }
-            })?;
-            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
-        }
-        let dir = Self::open_existing(path)?;
+        let clean = sanitize_dir_path(path)?;
+        let mut created = false;
+        let dir = match Self::open_existing(&clean) {
+            Ok(dir) => dir,
+            Err(Error::Io(ref err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(mode)
+                    .create(&clean)
+                    .map_err(|e| {
+                        if matches!(e.raw_os_error(), Some(libc::ENOSPC | libc::EDQUOT)) {
+                            Error::DiskFull(format!("create directory {}: {e}", clean.display()))
+                        } else {
+                            Error::Io(e)
+                        }
+                    })?;
+                created = true;
+                Self::open_existing(&clean)?
+            }
+            Err(err) => return Err(err),
+        };
         if check_owner {
-            let st = fstat(&dir.fd).map_err(|e| map_errno(e, "stat cache dir", Some(path)))?;
+            let st = fstat(&dir.fd).map_err(|e| map_errno(e, "stat cache dir", Some(&clean)))?;
             let uid = crate::ffi::effective_uid();
             if st.st_uid != uid {
                 return Err(Error::Invalid(format!(
                     "directory {} is not owned by current user",
-                    path.display()
+                    clean.display()
                 )));
             }
+            if (st.st_mode & 0o022) != 0 {
+                let _ = fchmod(&dir.fd, Mode::from_bits_truncate(mode & 0o700));
+                let st2 =
+                    fstat(&dir.fd).map_err(|e| map_errno(e, "stat cache dir", Some(&clean)))?;
+                if (st2.st_mode & 0o022) != 0 {
+                    return Err(Error::Invalid(format!(
+                        "directory {} has unsafe group/world write permissions",
+                        clean.display()
+                    )));
+                }
+            }
+        }
+        if created {
+            let _ = fchmod(&dir.fd, Mode::from_bits_truncate(mode));
         }
         Ok(dir)
     }
@@ -168,10 +209,11 @@ impl PinnedDir {
         ) {
             Ok(fd) => Ok(StagedFile {
                 file: Some(File::from(fd)),
-                parent_fd: self.fd.try_clone()?,
+                parent_fd: None,
                 temp_name: None,
             }),
             Err(Errno::OPNOTSUPP | Errno::INVAL | Errno::ISDIR | Errno::NOENT) => {
+                let parent_fd = self.fd.try_clone()?;
                 let temp_name = format!(".editbay-stage-{}.tmp", Uuid::new_v4());
                 let fd = openat(
                     &self.fd,
@@ -186,7 +228,7 @@ impl PinnedDir {
                 .map_err(|e| map_errno(e, "stage fallback", Some(&self.path.join(&temp_name))))?;
                 Ok(StagedFile {
                     file: Some(File::from(fd)),
-                    parent_fd: self.fd.try_clone()?,
+                    parent_fd: Some(parent_fd),
                     temp_name: Some(temp_name),
                 })
             }
@@ -250,6 +292,7 @@ impl PinnedDir {
     pub fn write_replace_cache(&self, name: &str, bytes: &[u8]) -> Result<()> {
         use std::io::Write;
         validate_entry_name(name)?;
+        let parent_fd = self.fd.try_clone()?;
         let temp_name = format!(".editbay-cache-{}.tmp", Uuid::new_v4());
         let fd = openat(
             &self.fd,
@@ -260,7 +303,7 @@ impl PinnedDir {
         .map_err(|e| map_errno(e, "create cache temp", Some(&self.path.join(&temp_name))))?;
         let mut staged = StagedFile {
             file: Some(File::from(fd)),
-            parent_fd: self.fd.try_clone()?,
+            parent_fd: Some(parent_fd),
             temp_name: Some(temp_name.clone()),
         };
         if let Some(file) = staged.file.as_mut() {
@@ -302,18 +345,25 @@ impl PinnedDir {
         Ok(())
     }
 
+    /// Remove an empty immediate subdirectory via `unlinkat(..., REMOVEDIR)` (never follows symlinks).
+    pub fn rmdir_entry(&self, name: &str) -> Result<()> {
+        validate_entry_name(name)?;
+        match unlinkat(&self.fd, name, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => Ok(()),
+            Err(e) => Err(map_errno(e, "rmdir", Some(&self.path.join(name)))),
+        }
+    }
+
     /// Synchronize directory metadata entries durably.
     pub fn sync(&self) -> Result<()> {
-        let dup = self.fd.try_clone()?;
-        File::from(dup).sync_all()?;
-        Ok(())
+        fsync(&self.fd).map_err(|e| map_errno(e, "fsync directory", Some(&self.path)))
     }
 }
 
 /// Private unpublished file with automatic cleanup on drop if not published.
 pub struct StagedFile {
     file: Option<File>,
-    parent_fd: OwnedFd,
+    parent_fd: Option<OwnedFd>,
     temp_name: Option<String>,
 }
 
@@ -332,8 +382,9 @@ impl StagedFile {
 impl Drop for StagedFile {
     fn drop(&mut self) {
         drop(self.file.take());
-        if let Some(temp_name) = self.temp_name.take() {
-            let _ = unlinkat(&self.parent_fd, &temp_name, AtFlags::empty());
+        if let (Some(parent_fd), Some(temp_name)) = (self.parent_fd.as_ref(), self.temp_name.take())
+        {
+            let _ = unlinkat(parent_fd, &temp_name, AtFlags::empty());
         }
     }
 }

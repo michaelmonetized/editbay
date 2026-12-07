@@ -276,42 +276,51 @@ fn resolve_item_mode(
     item: &ClipExportItem,
     index: &SeekIndex,
     can_copy: &std::result::Result<(), String>,
-) -> Result<(ClipCutMode, i64, Option<String>)> {
+) -> Result<(ClipCutMode, i64, i64, Option<String>)> {
     if index.pts.is_empty() {
         return Err(Error::Invalid("seek index has no keyframes".into()));
     }
-    let (_, nearest_kf) = index
+    let (nearest_idx, nearest_kf) = index
         .nearest_keyframe_at_or_before(item.start_tick)
         .unwrap_or((0, index.pts[0]));
+    let nearest_kf_dts = index.keyframe_dts(nearest_idx);
 
     match item.requested_mode {
-        ClipCutMode::FrameAccurate => Ok((ClipCutMode::FrameAccurate, nearest_kf, None)),
+        ClipCutMode::FrameAccurate => {
+            Ok((ClipCutMode::FrameAccurate, nearest_kf, nearest_kf_dts, None))
+        }
         ClipCutMode::StreamCopy => {
             if let Err(reason) = can_copy {
                 return Err(Error::StreamCopyUnsupported(reason.clone()));
             }
-            Ok((ClipCutMode::StreamCopy, nearest_kf, None))
+            Ok((ClipCutMode::StreamCopy, nearest_kf, nearest_kf_dts, None))
         }
         ClipCutMode::Auto => {
             if let Err(reason) = can_copy {
                 return Ok((
                     ClipCutMode::FrameAccurate,
                     nearest_kf,
+                    nearest_kf_dts,
                     Some(format!("re-encoded: {reason}")),
                 ));
             }
             match index.pts.binary_search(&item.start_tick) {
-                Ok(kf_idx) if index.open_gop.get(kf_idx).copied().unwrap_or(0) == 0 => {
-                    Ok((ClipCutMode::StreamCopy, item.start_tick, None))
-                }
+                Ok(kf_idx) if index.open_gop.get(kf_idx).copied().unwrap_or(1) == 0 => Ok((
+                    ClipCutMode::StreamCopy,
+                    item.start_tick,
+                    index.keyframe_dts(kf_idx),
+                    None,
+                )),
                 Ok(_) => Ok((
                     ClipCutMode::FrameAccurate,
                     nearest_kf,
+                    nearest_kf_dts,
                     Some("keyframe is open-GOP; re-encoded for clean start".into()),
                 )),
                 Err(_) => Ok((
                     ClipCutMode::FrameAccurate,
                     nearest_kf,
+                    nearest_kf_dts,
                     Some("in-point is not on a keyframe; re-encoded for frame accuracy".into()),
                 )),
             }
@@ -373,20 +382,14 @@ where
                 item.name
             )));
         }
-        if clips_dir.entry_exists(&item.output_filename)? {
-            return Err(Error::Exists(clips_dir.path().join(&item.output_filename)));
-        }
-        // Check symlink_metadata on the full path too in case the path aliases the source file.
-        let full_target = clips_dir.path().join(&item.output_filename);
-        if let Ok(meta) = std::fs::symlink_metadata(&full_target) {
-            use std::os::unix::fs::MetadataExt;
+        if let Some((dev, ino)) = clips_dir.entry_inode(&item.output_filename)? {
             let src_stamp = source.stamp();
-            if meta.dev() == src_stamp.device && meta.ino() == src_stamp.inode {
+            if dev == src_stamp.device && ino == src_stamp.inode {
                 return Err(Error::Invalid(
                     "refusing to write clip over its own source recording".into(),
                 ));
             }
-            return Err(Error::Exists(full_target));
+            return Err(Error::Exists(clips_dir.path().join(&item.output_filename)));
         }
     }
 
@@ -401,10 +404,20 @@ where
             .collect::<VecDeque<_>>(),
     );
     let results: Mutex<Vec<Option<ClipExportItemReceipt>>> = Mutex::new(vec![None; total]);
+    let published: Mutex<Vec<(String, (u64, u64))>> = Mutex::new(Vec::with_capacity(total));
     let completed = AtomicUsize::new(0);
     let first_error: Mutex<Option<Error>> = Mutex::new(None);
     let progress_cb = Mutex::new(&mut on_progress);
     let barrier = CancelPublishBarrier::new();
+
+    struct PanicBarrierGuard<'a>(&'a CancelPublishBarrier);
+    impl Drop for PanicBarrierGuard<'_> {
+        fn drop(&mut self) {
+            if std::thread::panicking() {
+                self.0.request_cancel();
+            }
+        }
+    }
 
     let fps_num = i32::try_from(index.frame_rate.numerator)
         .map_err(|_| Error::Invalid("frame rate numerator overflow".into()))?;
@@ -416,6 +429,7 @@ where
         for worker_idx in 0..jobs {
             let queue = &queue;
             let results = &results;
+            let published = &published;
             let completed = &completed;
             let first_error = &first_error;
             let progress_cb = &progress_cb;
@@ -423,6 +437,7 @@ where
 
             let _ = worker_idx;
             scope.spawn(move || {
+                let _panic_guard = PanicBarrierGuard(barrier);
                 let mut extractor: Option<NativeClipExtractor> = None;
                 let mut can_copy_cache: Option<std::result::Result<(), String>> = None;
 
@@ -464,53 +479,82 @@ where
                         let can_copy = can_copy_cache
                             .as_ref()
                             .expect("can_copy_cache populated with extractor");
-                        let (actual_mode, target_kf_pts, fallback_reason) =
+                        let (actual_mode, target_kf_pts, target_kf_dts, mut fallback_reason) =
                             resolve_item_mode(&item, index, can_copy)?;
 
                         let mut staged = clips_dir.stage_file()?;
                         let progress_pkts = AtomicU64::new(0);
-                        let raw = {
-                            let ex = extractor.as_mut().expect("extractor initialized");
-                            match actual_mode {
-                                ClipCutMode::StreamCopy => ex.extract_copy(
-                                    staged.file(),
-                                    &ExtractCopyParams {
-                                        target_kf_pts,
-                                        end_tick: item.end_tick,
-                                        nominal_frame_ticks: nominal_ticks,
-                                        fps_num,
-                                        fps_den,
-                                        progress: Some(&progress_pkts),
-                                    },
-                                )?,
-                                ClipCutMode::FrameAccurate | ClipCutMode::Auto => ex
-                                    .extract_accurate(
+                        let raw = match actual_mode {
+                            ClipCutMode::StreamCopy => {
+                                let copy_res = {
+                                    let ex = extractor.as_mut().expect("extractor initialized");
+                                    ex.extract_copy(
                                         staged.file(),
-                                        &ExtractAccurateParams {
-                                            start_tick: item.start_tick,
-                                            end_tick: item.end_tick,
+                                        &ExtractCopyParams {
                                             target_kf_pts,
-                                            first_pts: index.first_pts,
+                                            target_kf_dts,
+                                            end_tick: item.end_tick,
                                             nominal_frame_ticks: nominal_ticks,
                                             fps_num,
                                             fps_den,
                                             progress: Some(&progress_pkts),
                                         },
-                                    )?,
+                                    )
+                                };
+                                match copy_res {
+                                    Ok(raw) => raw,
+                                    Err(
+                                        err @ (Error::StreamCopyUnsupported(_) | Error::Codec(_)),
+                                    ) if item.requested_mode == ClipCutMode::Auto
+                                        && !cancel.is_cancelled() =>
+                                    {
+                                        // Runtime fallback to frame-accurate re-encode on fresh staged file.
+                                        drop(staged);
+                                        if extractor.as_ref().is_none_or(|e| e.is_broken()) {
+                                            let ex = open_worker_extractor(source, index, cancel)?;
+                                            can_copy_cache = Some(ex.can_copy());
+                                            extractor = Some(ex);
+                                        }
+                                        staged = clips_dir.stage_file()?;
+                                        fallback_reason =
+                                            Some(format!("stream copy failed ({err}); re-encoded"));
+                                        let ex = extractor.as_mut().expect("extractor initialized");
+                                        ex.extract_accurate(
+                                            staged.file(),
+                                            &ExtractAccurateParams {
+                                                start_tick: item.start_tick,
+                                                end_tick: item.end_tick,
+                                                target_kf_pts,
+                                                first_pts: index.first_pts,
+                                                nominal_frame_ticks: nominal_ticks,
+                                                fps_num,
+                                                fps_den,
+                                                progress: Some(&progress_pkts),
+                                            },
+                                        )?
+                                    }
+                                    Err(err) => return Err(err),
+                                }
+                            }
+                            ClipCutMode::FrameAccurate | ClipCutMode::Auto => {
+                                let ex = extractor.as_mut().expect("extractor initialized");
+                                ex.extract_accurate(
+                                    staged.file(),
+                                    &ExtractAccurateParams {
+                                        start_tick: item.start_tick,
+                                        end_tick: item.end_tick,
+                                        target_kf_pts,
+                                        first_pts: index.first_pts,
+                                        nominal_frame_ticks: nominal_ticks,
+                                        fps_num,
+                                        fps_den,
+                                        progress: Some(&progress_pkts),
+                                    },
+                                )?
                             }
                         };
 
-                        source.check_current(cancel)?;
-                        let (file_bytes, sha256) = hash_staged_file(staged.file_mut())?;
-
-                        // Acquire lock-free cancel-vs-publish barrier right before publishing.
-                        let Some(_publish_guard) = barrier.try_begin_publish(cancel) else {
-                            return Err(Error::Cancelled);
-                        };
-                        let dev_ino =
-                            clips_dir.publish_no_overwrite(staged, &item.output_filename)?;
-                        drop(_publish_guard);
-
+                        // Validate output metadata BEFORE publishing to disk.
                         let out_tb = TimeBase {
                             numerator: u32::try_from(raw.out_tb_num)
                                 .map_err(|_| Error::Invalid("invalid output time base".into()))?,
@@ -525,6 +569,20 @@ where
                                 .map_err(|_| Error::Invalid("invalid output fps".into()))?,
                         )
                         .map_err(Error::Document)?;
+
+                        source.check_current(cancel)?;
+                        let (file_bytes, sha256) = hash_staged_file(staged.file_mut())?;
+
+                        // Acquire lock-free cancel-vs-publish barrier right before publishing.
+                        let Some(_publish_guard) = barrier.try_begin_publish(cancel) else {
+                            return Err(Error::Cancelled);
+                        };
+                        let dev_ino =
+                            clips_dir.publish_no_overwrite(staged, &item.output_filename)?;
+                        if let Ok(mut pub_list) = published.lock() {
+                            pub_list.push((item.output_filename.clone(), dev_ino));
+                        }
+                        drop(_publish_guard);
 
                         let expected_adjustment = if raw.padded_odd_dim != 0 {
                             Some(format!(
@@ -589,27 +647,40 @@ where
 
                     match outcome {
                         Ok(receipt) => {
-                            let done_now = completed.fetch_add(1, Ordering::AcqRel) + 1;
-                            if let Ok(mut cb) = progress_cb.lock() {
-                                cb(ClipExportProgress {
-                                    completed: done_now,
-                                    total,
-                                    item_index: receipt.index,
-                                    mark_id: receipt.mark_id,
-                                    output_filename: receipt.output_filename.clone(),
-                                    status: ClipExportStatus::Done,
-                                    actual_mode: Some(receipt.actual_mode),
-                                    fallback_reason: receipt.fallback_reason.clone(),
-                                    message: receipt.expected_adjustment.clone(),
-                                });
-                            }
+                            let progress = ClipExportProgress {
+                                completed: completed.fetch_add(1, Ordering::AcqRel) + 1,
+                                total,
+                                item_index: receipt.index,
+                                mark_id: receipt.mark_id,
+                                output_filename: receipt.output_filename.clone(),
+                                status: ClipExportStatus::Done,
+                                actual_mode: Some(receipt.actual_mode),
+                                fallback_reason: receipt.fallback_reason.clone(),
+                                message: receipt.expected_adjustment.clone(),
+                            };
                             if let Ok(mut r) = results.lock() {
                                 r[slot] = Some(receipt);
                             }
+                            if let Ok(mut cb) = progress_cb.lock() {
+                                cb(progress);
+                            }
                         }
                         Err(err) => {
-                            let is_cancel =
-                                matches!(err, Error::Cancelled) || cancel.is_cancelled();
+                            let is_external_cancel = cancel.is_cancelled();
+                            let is_cancel = matches!(err, Error::Cancelled) || is_external_cancel;
+                            let err_msg = err.to_string();
+                            // Record first real error BEFORE signalling barrier so sibling
+                            // barrier-aborted workers cannot mask a real failure as Cancelled.
+                            if let Ok(mut fe) = first_error.lock() {
+                                if !is_cancel {
+                                    if fe.is_none() || matches!(fe.as_ref(), Some(Error::Cancelled))
+                                    {
+                                        *fe = Some(err);
+                                    }
+                                } else if fe.is_none() && is_external_cancel {
+                                    *fe = Some(Error::Cancelled);
+                                }
+                            }
                             barrier.request_cancel();
                             if let Ok(mut cb) = progress_cb.lock() {
                                 cb(ClipExportProgress {
@@ -625,13 +696,8 @@ where
                                     },
                                     actual_mode: None,
                                     fallback_reason: None,
-                                    message: Some(err.to_string()),
+                                    message: Some(err_msg),
                                 });
-                            }
-                            if let Ok(mut fe) = first_error.lock()
-                                && fe.is_none()
-                            {
-                                *fe = Some(if is_cancel { Error::Cancelled } else { err });
                             }
                             break;
                         }
@@ -643,25 +709,46 @@ where
 
     barrier.wait_for_active_publishers();
 
+    let rollback_published = || {
+        if let Ok(pub_list) = published.lock() {
+            for (name, (dev, ino)) in pub_list.iter().rev() {
+                let _ = clips_dir.unlink_if_same_inode(name, *dev, *ino);
+            }
+            let _ = clips_dir.sync();
+        }
+    };
+
     if let Ok(mut fe) = first_error.lock()
         && let Some(err) = fe.take()
     {
+        rollback_published();
         return Err(err);
     }
     if cancel.is_cancelled() || barrier.is_cancelled() {
+        rollback_published();
         return Err(Error::Cancelled);
     }
 
-    clips_dir.sync()?;
+    if let Err(err) = clips_dir.sync() {
+        rollback_published();
+        return Err(err);
+    }
 
     let mut receipts = Vec::with_capacity(total);
     let mut copy_count = 0usize;
     let mut reencode_count = 0usize;
-    let mut guard = results
-        .into_inner()
-        .map_err(|_| Error::Invalid("batch result lock poisoned".into()))?;
+    let mut guard = match results.into_inner() {
+        Ok(g) => g,
+        Err(_) => {
+            rollback_published();
+            return Err(Error::Invalid("batch result lock poisoned".into()));
+        }
+    };
     for slot in guard.drain(..) {
-        let receipt = slot.ok_or_else(|| Error::Invalid("missing batch export receipt".into()))?;
+        let Some(receipt) = slot else {
+            rollback_published();
+            return Err(Error::Invalid("missing batch export receipt".into()));
+        };
         if receipt.actual_mode == ClipCutMode::StreamCopy {
             copy_count += 1;
         } else {

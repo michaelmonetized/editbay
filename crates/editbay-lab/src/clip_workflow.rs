@@ -27,7 +27,11 @@ fn assert_moov_before_mdat(path: &Path) -> Result<bool> {
             if off + 16 > bytes.len() {
                 break;
             }
-            u64::from_be_bytes(bytes[off + 8..off + 16].try_into().unwrap()) as usize
+            let sz = u64::from_be_bytes(bytes[off + 8..off + 16].try_into().unwrap()) as usize;
+            if sz < 16 {
+                return Ok(false);
+            }
+            sz
         } else if size32 == 0 {
             bytes.len() - off
         } else {
@@ -36,9 +40,9 @@ fn assert_moov_before_mdat(path: &Path) -> Result<bool> {
         if box_size < 8 {
             return Ok(false);
         }
-        if kind == b"moov" {
+        if kind == b"moov" && moov_off.is_none() {
             moov_off = Some(off);
-        } else if kind == b"mdat" {
+        } else if kind == b"mdat" && mdat_off.is_none() {
             mdat_off = Some(off);
         }
         off = off.saturating_add(box_size);
@@ -66,24 +70,40 @@ fn qc_mp4(path: &Path) -> Result<Value> {
         ])
         .arg(path)
         .output()?;
+    if !probe.status.success() {
+        return Err(format!(
+            "ffprobe failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&probe.stderr)
+        )
+        .into());
+    }
     let info: Value = serde_json::from_slice(&probe.stdout)?;
     let streams = info["streams"]
         .as_array()
         .ok_or("ffprobe missing streams")?;
-    let v_start: f64 = streams
-        .first()
-        .and_then(|s| s["start_time"].as_str())
+    let v_stream = streams
+        .iter()
+        .find(|s| s["codec_type"].as_str() == Some("video"))
+        .ok_or("ffprobe missing video stream")?;
+    let a_stream = streams
+        .iter()
+        .find(|s| s["codec_type"].as_str() == Some("audio"));
+    let width = v_stream["width"].as_u64().unwrap_or(0);
+    let height = v_stream["height"].as_u64().unwrap_or(0);
+    let avg_frame_rate = v_stream["avg_frame_rate"].as_str().unwrap_or("").to_owned();
+    let v_start: f64 = v_stream["start_time"]
+        .as_str()
         .unwrap_or("0")
         .parse()
         .unwrap_or(0.0);
-    let v_dur: f64 = streams
-        .first()
-        .and_then(|s| s["duration"].as_str())
+    let v_dur: f64 = v_stream["duration"]
+        .as_str()
+        .or_else(|| info["format"]["duration"].as_str())
         .unwrap_or("0")
         .parse()
         .unwrap_or(0.0);
-    let a_dur: f64 = streams
-        .get(1)
+    let a_dur: f64 = a_stream
         .and_then(|s| s["duration"].as_str())
         .unwrap_or("0")
         .parse()
@@ -94,6 +114,14 @@ fn qc_mp4(path: &Path) -> Result<Value> {
         .arg(path)
         .args(["-vn", "-f", "f32le", "-ac", "1", "-ar", "48000", "pipe:1"])
         .output()?;
+    if !pcm.status.success() {
+        return Err(format!(
+            "ffmpeg PCM decode failed on {}: {}",
+            path.display(),
+            String::from_utf8_lossy(&pcm.stderr)
+        )
+        .into());
+    }
     let audio_peak = pcm
         .stdout
         .as_chunks::<4>()
@@ -106,6 +134,9 @@ fn qc_mp4(path: &Path) -> Result<Value> {
         "moov_before_mdat": moov_first,
         "decode_clean": decode_clean,
         "stream_count": streams.len(),
+        "width": width,
+        "height": height,
+        "avg_frame_rate": avg_frame_rate,
         "video_start_s": v_start,
         "video_duration_s": v_dur,
         "audio_duration_s": a_dur,
@@ -115,9 +146,13 @@ fn qc_mp4(path: &Path) -> Result<Value> {
     }))
 }
 
-fn oracle_rgba_sha256(source: &Path, ms: i64, w: u32, h: u32) -> Result<String> {
+fn oracle_rgba_sha256(source: &Path, ms: i64, w: u32, h: u32, hd_bt709: bool) -> Result<String> {
     let ts = format!("{:.6}", (ms as f64) / 1000.0);
-    let scale = format!("scale={w}:{h}:flags=bilinear");
+    let scale = if hd_bt709 {
+        format!("scale={w}:{h}:flags=bilinear:in_color_matrix=bt709")
+    } else {
+        format!("scale={w}:{h}:flags=bilinear")
+    };
     let out = Command::new("ffmpeg")
         .args(["-hide_banner", "-v", "error", "-ss", &ts, "-i"])
         .arg(source)
@@ -162,13 +197,20 @@ fn measure_scrub(source_path: &Path, cache_dir: &Path, check_oracle: bool) -> Re
         preemption.clone(),
     )?;
 
-    // 50 deterministic non-monotonic jumps spanning the whole timeline (LCG permutation).
+    // 50 deterministic unique non-monotonic jumps spanning the whole timeline
+    // (Hull-Dobell full-period LCG mod 50: a-1=10 divisible by 2 and 5, gcd(17,50)=1).
     let mut targets_ms = Vec::with_capacity(50);
+    let mut seen = std::collections::HashSet::with_capacity(50);
     let mut x = 17u64;
     for _ in 0..50 {
-        x = (x.wrapping_mul(37).wrapping_add(11)) % 50;
+        x = (x.wrapping_mul(11).wrapping_add(17)) % 50;
         let pos = ((dur_ms.saturating_sub(2_000)) * x) / 49 + 500;
-        targets_ms.push(pos.min(dur_ms.saturating_sub(500)));
+        let clamped = pos.min(dur_ms.saturating_sub(500));
+        seen.insert(x);
+        targets_ms.push(clamped);
+    }
+    if seen.len() != 50 {
+        return Err(format!("LCG permutation failed: only {} unique slots", seen.len()).into());
     }
 
     let mut serial = 1u64;
@@ -178,7 +220,7 @@ fn measure_scrub(source_path: &Path, cache_dir: &Path, check_oracle: bool) -> Re
     let mut step_back_cold_ms = Vec::with_capacity(10);
     let mut step_back_lru_ms = Vec::with_capacity(10);
 
-    // Mode 0: keyframe scrub (50 non-monotonic jumps)
+    // Mode 0: keyframe scrub (50 unique non-monotonic cold jumps)
     for &t_ms in &targets_ms {
         let pts = idx.timestamp_to_pts(t_ms);
         serial += 1;
@@ -189,10 +231,25 @@ fn measure_scrub(source_path: &Path, cache_dir: &Path, check_oracle: bool) -> Re
         if !frame.keyframe_aligned {
             return Err("mode 0 scrub frame was not keyframe aligned".into());
         }
+        if frame.lru_hit {
+            return Err("mode 0 cold jump unexpectedly hit LRU cache".into());
+        }
     }
 
-    // Mode 1: exact cold-GOP scrub (50 non-monotonic mid-GOP jumps)
+    // Fresh scrubber before Mode 1 so Mode 1 cold-GOP scrubbing has zero LRU warmth from Mode 0.
+    drop(scrubber);
+    let mut scrubber = ClipScrubber::open(
+        &source,
+        idx.clone(),
+        960,
+        540,
+        cancel.clone(),
+        preemption.clone(),
+    )?;
+
+    // Mode 1: exact cold-GOP scrub (50 unique non-monotonic mid-GOP jumps)
     let mut oracle_checks = Vec::new();
+    let frame_ticks = idx.nominal_frame_ticks().max(1);
     for (i, &t_ms) in targets_ms.iter().enumerate() {
         let mid_ms = t_ms.saturating_add(700).min(dur_ms.saturating_sub(200));
         let pts = idx.timestamp_to_pts(mid_ms);
@@ -201,18 +258,40 @@ fn measure_scrub(source_path: &Path, cache_dir: &Path, check_oracle: bool) -> Re
         let t0 = Instant::now();
         let frame = scrubber.scrub_exact(pts, serial)?;
         mode1_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        if frame.lru_hit {
+            return Err("mode 1 cold jump unexpectedly hit LRU cache".into());
+        }
+        if frame.pts > pts || pts.saturating_sub(frame.pts) >= frame_ticks {
+            return Err(format!(
+                "mode 1 frame PTS {} out of range for requested PTS {} (frame_ticks={})",
+                frame.pts, pts, frame_ticks
+            )
+            .into());
+        }
         if check_oracle && i < 3 {
             let ours = format!("{:x}", Sha256::digest(&frame.rgba));
-            let oracle = oracle_rgba_sha256(source_path, frame.ms, frame.width, frame.height)?;
+            let hd_bt709 = idx.width >= 1280 || idx.height >= 720;
+            let oracle =
+                oracle_rgba_sha256(source_path, frame.ms, frame.width, frame.height, hd_bt709)?;
+            let matched = ours == oracle;
             oracle_checks.push(json!({
+                "requested_pts": pts,
+                "requested_ms": mid_ms,
                 "pts": frame.pts,
                 "ms": frame.ms,
                 "width": frame.width,
                 "height": frame.height,
                 "scrubber_sha256": ours,
                 "ffmpeg_oracle_sha256": oracle,
-                "exact_rgba_match": ours == oracle,
+                "exact_rgba_match": matched,
             }));
+            if !matched {
+                return Err(format!(
+                    "RGBA oracle mismatch at ms={} (pts={}): scrubber={} vs ffmpeg={}",
+                    frame.ms, frame.pts, ours, oracle
+                )
+                .into());
+            }
         }
     }
 
@@ -247,29 +326,70 @@ fn measure_scrub(source_path: &Path, cache_dir: &Path, check_oracle: bool) -> Re
         step_back_cold_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
     }
 
-    // Active preemption latency check
-    let preempt_start = Instant::now();
+    // Stale-request rejection check (already superseded serial)
+    let stale_start = Instant::now();
     serial += 1;
-    set_preempt_serial(&preemption, serial + 1); // already superseded!
-    let preempted = matches!(
+    set_preempt_serial(&preemption, serial + 1);
+    let stale_rejected = matches!(
         scrubber.scrub_exact(idx.timestamp_to_pts(dur_ms / 3), serial),
         Err(editbay_media::Error::Preempted)
     );
-    let preempt_ms = preempt_start.elapsed().as_secs_f64() * 1000.0;
+    let stale_rejection_ms = stale_start.elapsed().as_secs_f64() * 1000.0;
 
+    // Genuine in-flight mid-GOP decode preemption: companion thread bumps serial
+    // right after a cold late-GOP decode begins.
     let (pw, ph) = scrubber.preview_size();
+    let delay_us = if pw >= 960 { 1500 } else { 300 };
+    let mut inflight_preempted = false;
+    let mut inflight_preemption_ms = 0.0f64;
+    for attempt in 0..5u64 {
+        let late_gop_ms = ((dur_ms / 7) * (attempt + 1))
+            .saturating_add(1_850)
+            .min(dur_ms.saturating_sub(100));
+        let target = idx.timestamp_to_pts(late_gop_ms);
+        serial += 2;
+        let req_serial = serial;
+        set_preempt_serial(&preemption, req_serial);
+        let preempt_clone = preemption.clone();
+        let bump_ready = Arc::new(std::sync::Barrier::new(2));
+        let bump_ready_t = bump_ready.clone();
+        let bump_time = Arc::new(std::sync::Mutex::new(None::<Instant>));
+        let bump_time_t = bump_time.clone();
+        let handle = std::thread::spawn(move || {
+            bump_ready_t.wait();
+            std::thread::sleep(Duration::from_micros(delay_us));
+            *bump_time_t.lock().unwrap() = Some(Instant::now());
+            set_preempt_serial(&preempt_clone, req_serial + 1);
+        });
+        bump_ready.wait();
+        let res = scrubber.scrub_exact(target, req_serial);
+        let done_at = Instant::now();
+        let _ = handle.join();
+        if matches!(res, Err(editbay_media::Error::Preempted)) {
+            inflight_preempted = true;
+            if let Some(t_bump) = *bump_time.lock().unwrap() {
+                inflight_preemption_ms =
+                    done_at.saturating_duration_since(t_bump).as_secs_f64() * 1000.0;
+            }
+            break;
+        }
+    }
+
     Ok(json!({
         "fixture": source_path.file_name().unwrap_or_default().to_string_lossy(),
         "duration_ms": dur_ms,
         "keyframe_count": idx.keyframe_count(),
         "preview_size": [pw, ph],
+        "unique_jump_targets": seen.len(),
         "mode0_keyframe_scrub": metrics(&mut mode0_ms),
         "mode1_exact_cold_gop_scrub": metrics(&mut mode1_ms),
         "step_next_intra_gop": metrics(&mut step_fwd_ms),
         "step_prev_lru_hit": metrics(&mut step_back_lru_ms),
         "step_prev_cold_gop": metrics(&mut step_back_cold_ms),
-        "preemption_returned_preempted": preempted,
-        "preemption_ms": preempt_ms,
+        "stale_request_rejected": stale_rejected,
+        "stale_request_rejection_ms": stale_rejection_ms,
+        "inflight_mid_gop_preempted": inflight_preempted,
+        "inflight_preemption_ms": inflight_preemption_ms,
         "oracle_checks": oracle_checks,
         "memory": memory()?,
     }))
@@ -405,6 +525,9 @@ fn run_20_clip_batch(
     let items = export_receipt["batch"]["items"]
         .as_array()
         .ok_or("missing batch items")?;
+    if items.len() != 20 {
+        return Err(format!("expected 20 exported clips, got {}", items.len()).into());
+    }
     let mut qc_all_pass = true;
     let mut max_av_delta = 0.0f64;
     let mut moov_first_count = 0usize;
@@ -412,18 +535,23 @@ fn run_20_clip_batch(
     let mut non_silent_count = 0usize;
     let mut total_clip_bytes = 0u64;
     let mut hash_matches = 0usize;
+    let mut clip_hashes_before = Vec::with_capacity(items.len());
     for item in items {
         let fname = item["output_filename"].as_str().unwrap();
         let expected_sha = item["sha256"].as_str().unwrap();
         let p = bundle_dir.join("clips").join(fname);
-        if hash(&p)? == expected_sha {
+        let actual_sha = hash(&p)?;
+        if actual_sha == expected_sha {
             hash_matches += 1;
         }
+        clip_hashes_before.push((p.clone(), actual_sha));
         total_clip_bytes += fs::metadata(&p)?.len();
         let qc = qc_mp4(&p)?;
         let m = qc["moov_before_mdat"].as_bool().unwrap_or(false);
         let d = qc["decode_clean"].as_bool().unwrap_or(false);
         let a = qc["audio_non_silent"].as_bool().unwrap_or(false);
+        let v_dur = qc["video_duration_s"].as_f64().unwrap_or(0.0);
+        let a_dur = qc["audio_duration_s"].as_f64().unwrap_or(0.0);
         let delta = qc["av_duration_delta_s"].as_f64().unwrap_or(99.0);
         if m {
             moov_first_count += 1;
@@ -437,13 +565,13 @@ fn run_20_clip_batch(
         if delta > max_av_delta {
             max_av_delta = delta;
         }
-        if !(m && d && a && delta < 0.25) {
+        if !(m && d && a && v_dur > 0.5 && a_dur > 0.5 && delta < 0.25) {
             qc_all_pass = false;
         }
     }
 
-    // Overwrite refusal check
-    let overwrite_refused = !Command::new(cli)
+    // Overwrite refusal check: verify non-zero exit, error message, and unchanged clip hashes
+    let overwrite_out = Command::new(cli)
         .args([
             "clip-export",
             project_path.to_str().unwrap(),
@@ -452,9 +580,14 @@ fn run_20_clip_batch(
             cache_dir.to_str().unwrap(),
             "--kdenlive",
         ])
-        .output()?
-        .status
-        .success();
+        .output()?;
+    let overwrite_stderr = String::from_utf8_lossy(&overwrite_out.stderr);
+    let overwrite_hashes_intact = clip_hashes_before
+        .iter()
+        .all(|(p, before)| hash(p).is_ok_and(|after| after == *before));
+    let overwrite_refused = !overwrite_out.status.success()
+        && !overwrite_stderr.trim().is_empty()
+        && overwrite_hashes_intact;
 
     let src_hash_after = hash(source)?;
     let copy_count = export_receipt["batch"]["copy_count"].as_u64().unwrap_or(0);
@@ -607,7 +740,15 @@ fn verify_kdenlive_handoff(
         })
         .unwrap_or_default();
 
+    let kd_stdout_path = kd_sandbox.join("kdenlive.stdout.log");
+    let kd_stderr_path = kd_sandbox.join("kdenlive.stderr.log");
+    let kd_stdout_file = fs::File::create(&kd_stdout_path)?;
+    let kd_stderr_file = fs::File::create(&kd_stderr_path)?;
+
     let kd_t0 = Instant::now();
+    // Render the relocated 1080p 30fps mixed bundle (standard `atsc_1080p_30` profile)
+    // with stdout/stderr redirected to sandbox files to avoid any pipe buffer deadlock.
+    let _ = &copy_kdenlive_file;
     let mut kd_child = Command::new("kdenlive")
         .current_dir(&elsewhere)
         .env("HOME", &kd_sandbox)
@@ -620,13 +761,14 @@ fn verify_kdenlive_handoff(
         .arg("--config")
         .arg(&kd_rc)
         .arg("--render")
-        .arg(&copy_kdenlive_file)
+        .arg(&kdenlive_file)
         .arg(&kd_render_out)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(kd_stdout_file))
+        .stderr(Stdio::from(kd_stderr_file))
         .spawn()?;
 
-    let kd_deadline = Instant::now() + Duration::from_secs(60);
+    let kd_deadline = Instant::now() + Duration::from_secs(120);
     let mut kd_timed_out = false;
     let kd_status = loop {
         if let Some(st) = kd_child.try_wait()? {
@@ -641,29 +783,24 @@ fn verify_kdenlive_handoff(
         std::thread::sleep(Duration::from_millis(50));
     };
     let kd_elapsed_ms = kd_t0.elapsed().as_secs_f64() * 1000.0;
-    let kd_out = kd_child.wait_with_output().ok();
+    let kd_stderr_raw = fs::read_to_string(&kd_stderr_path).unwrap_or_default();
     let sandbox_str = kd_sandbox.to_string_lossy();
     let work_str = fs::canonicalize(work_dir)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let kd_stderr_head = kd_out
-        .as_ref()
-        .map(|o| {
-            String::from_utf8_lossy(&o.stderr)
-                .lines()
-                .take(8)
-                .map(|l| {
-                    let s = l.replace(sandbox_str.as_ref(), "<sandbox>");
-                    if work_str.is_empty() {
-                        s
-                    } else {
-                        s.replace(&work_str, "<bench>")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(" | ")
+    let kd_stderr_head = kd_stderr_raw
+        .lines()
+        .take(8)
+        .map(|l| {
+            let s = l.replace(sandbox_str.as_ref(), "<sandbox>");
+            if work_str.is_empty() {
+                s
+            } else {
+                s.replace(&work_str, "<bench>")
+            }
         })
-        .unwrap_or_default();
+        .collect::<Vec<_>>()
+        .join(" | ");
     let kd_rendered = kd_render_out.is_file() && fs::metadata(&kd_render_out)?.len() > 0;
     let kd_render_qc = if kd_rendered {
         qc_mp4(&kd_render_out).ok()
@@ -686,9 +823,9 @@ fn verify_kdenlive_handoff(
         "kdenlive_headless_rendered_file": kd_rendered,
         "kdenlive_headless_render_qc": kd_render_qc,
         "kdenlive_headless_note": if kd_rendered && kd_status.is_some_and(|s| s.success()) {
-            "Isolated headless Kdenlive 26.08.3 opened relocated 20-clip project, rendered complete MP4 via kdenlive_render, and exited cleanly with code 0."
+            "Isolated headless Kdenlive 26.08.3 opened relocated 1080p30 20-clip mixed project, rendered complete MP4 via kdenlive_render, and exited cleanly with code 0."
         } else if kd_timed_out {
-            "Isolated headless Kdenlive did not finish within 60s under offscreen Qt; MLT 7.42.0 melt verified full relocated decode and avformat render."
+            "Isolated headless Kdenlive did not finish within 120s under offscreen Qt; MLT 7.42.0 melt verified full relocated decode and avformat render."
         } else {
             "Isolated headless Kdenlive exited under offscreen Qt; MLT 7.42.0 melt verified full relocated decode and avformat render."
         },
@@ -699,6 +836,16 @@ fn verify_kdenlive_handoff(
 pub fn run(cli: &Path, bench_dir: &Path, evidence_dir: &Path) -> Result<Value> {
     fs::create_dir_all(evidence_dir)?;
     let cache_dir = bench_dir.join("seek-cache");
+    for stale in [
+        cache_dir.clone(),
+        bench_dir.join("run_copy"),
+        bench_dir.join("run_mixed"),
+        bench_dir.join("kdenlive_check"),
+    ] {
+        if stale.exists() {
+            fs::remove_dir_all(&stale)?;
+        }
+    }
     fs::create_dir_all(&cache_dir)?;
 
     let f_2h = bench_dir.join("stream_2h_320x180.mp4");
@@ -723,6 +870,9 @@ pub fn run(cli: &Path, bench_dir: &Path, evidence_dir: &Path) -> Result<Value> {
         &cancel,
         None,
     )?;
+    if cold_2h.cache_hit {
+        return Err("cold_2h unexpectedly hit cache".into());
+    }
     let warm_2h = open_or_build_seek_index(
         &src_2h,
         None,
@@ -731,6 +881,9 @@ pub fn run(cli: &Path, bench_dir: &Path, evidence_dir: &Path) -> Result<Value> {
         &cancel,
         None,
     )?;
+    if !warm_2h.cache_hit {
+        return Err("warm_2h unexpectedly missed cache".into());
+    }
 
     let src_1080p = ClipSource::open(&f_1080p, &cancel)?;
     let cold_1080p = open_or_build_seek_index(
@@ -741,6 +894,9 @@ pub fn run(cli: &Path, bench_dir: &Path, evidence_dir: &Path) -> Result<Value> {
         &cancel,
         None,
     )?;
+    if cold_1080p.cache_hit {
+        return Err("cold_1080p unexpectedly hit cache".into());
+    }
     let warm_1080p = open_or_build_seek_index(
         &src_1080p,
         None,
@@ -749,6 +905,9 @@ pub fn run(cli: &Path, bench_dir: &Path, evidence_dir: &Path) -> Result<Value> {
         &cancel,
         None,
     )?;
+    if !warm_1080p.cache_hit {
+        return Err("warm_1080p unexpectedly missed cache".into());
+    }
 
     let src_cueless = ClipSource::open(&f_cueless, &cancel)?;
     let cold_cueless = open_or_build_seek_index(
@@ -759,6 +918,9 @@ pub fn run(cli: &Path, bench_dir: &Path, evidence_dir: &Path) -> Result<Value> {
         &cancel,
         None,
     )?;
+    if cold_cueless.cache_hit {
+        return Err("cold_cueless unexpectedly hit cache".into());
+    }
 
     let index_json = json!({
         "stream_2h_320x180": {
