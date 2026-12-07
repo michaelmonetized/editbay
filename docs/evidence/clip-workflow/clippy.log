@@ -1,0 +1,21 @@
+=== touched crates: cargo clippy -p editbay-core -p editbay-media -p editbay-interchange -p editbay-automation -p editbay-cli -p editbay-app -p editbay-lab --all-targets --locked -- -A deprecated -D warnings ===
+    Finished `dev` profile [unoptimized] target(s) in 0.14s
+exit_code: 0
+
+=== workspace: cargo clippy --workspace --all-targets --locked -- -A deprecated -A clippy::chunks_exact_to_as_chunks -D warnings ===
+   Compiling editbay-media v0.1.0 (./crates/editbay-media)
+    Checking editbay-core v0.1.0 (./crates/editbay-core)
+   Compiling editbay-audio v0.1.0 (./crates/editbay-audio)
+    Checking egui-winit v0.36.1 (./vendor/egui-winit)
+    Checking editbay-ai v0.1.0 (./crates/editbay-ai)
+   Compiling editbay-reference v0.1.0 (./crates/editbay-reference)
+    Checking eframe v0.36.1 (./vendor/eframe)
+    Checking editbay-automation v0.1.0 (./crates/editbay-automation)
+    Checking editbay-render v0.1.0 (./crates/editbay-render)
+    Checking editbay-interchange v0.1.0 (./crates/editbay-interchange)
+    Checking editbay-delivery v0.1.0 (./crates/editbay-delivery)
+    Checking editbay-app v0.1.0 (./crates/editbay-app)
+    Checking editbay-cli v0.1.0 (./crates/editbay-cli)
+    Checking editbay-lab v0.1.0 (./crates/editbay-lab)
+    Finished `dev` profile [unoptimized] target(s) in 6.40s
+exit_code: 0

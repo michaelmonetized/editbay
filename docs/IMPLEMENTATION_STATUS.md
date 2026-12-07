@@ -113,6 +113,20 @@ complete-job release gates remain open.
 
 ## Implemented
 
+- Native and CLI [clip-extraction and Kdenlive hand-off workflow](CLIP_WORKFLOW.md):
+  content-addressed `.ebidx` seek indexes (MP4/MKV container fast path plus
+  B-frame and cueless MKV demux fallback), isolated `--clip-worker` keyframe and
+  frame-accurate scrubbing with 32-frame LRU preemption, accessible Phosphor
+  icon-first Clip Extract UI with full keyboard marking and drag-and-drop open
+  without claiming system `video/*` MIME defaults, isolated parallel
+  `StreamCopy`/`FrameAccurate` batch export with FD-only `+faststart` and atomic
+  cancellation, and relocatable Kdenlive 1.1 / MLT 7.42.0 project + markers
+  bundles. [Measured evidence](evidence/clip-workflow/README.md) verifies 2-hour
+  MP4, 1080p MP4, and cueless MKV scrubbing/export plus relocated `melt 7.42.0`
+  and isolated headless `kdenlive 26.08.3` renders. Single-video/primary-audio
+  clip scope, 8-bit SDR re-encode limits, physical display/hardware trials, and
+  full R3 editorial gates remain open.
+
 - Procedural polygons, animated feather/inversion and masked Over now use the
   shared FP16/FP32 GPU graph in native preview and master delivery. Geometry and
   masks stay typed, with bounded vertices and cumulative nested pixel-edge work.

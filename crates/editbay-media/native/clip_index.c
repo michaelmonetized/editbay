@@ -283,7 +283,18 @@ static int try_fastpath_index(AVFormatContext *fmt, int video_stream,
         return 1;
     }
 
-    /* MKV / WebM Cues fast path. */
+    /* MKV / WebM Cues fast path: require container duration (cueless / live MKVs lack
+       Cues and duration and only have the single probed frame from find_stream_info). */
+    int64_t dur_ticks = 0;
+    if (st->duration > 0) {
+        dur_ticks = st->duration;
+    } else if (fmt->duration > 0) {
+        dur_ticks = av_rescale_q(fmt->duration, AV_TIME_BASE_Q, st->time_base);
+    }
+    if (dur_ticks <= 0) return 0;
+    int64_t ten_sec = av_rescale_q(10, (AVRational){ 1, 1 }, st->time_base);
+    if (nb_entries < 2 && dur_ticks > ten_sec) return 0;
+
     int64_t first_pts = AV_NOPTS_VALUE;
     int64_t last_pts = AV_NOPTS_VALUE;
     for (int i = 0; i < nb_entries; i++) {
@@ -308,12 +319,6 @@ static int try_fastpath_index(AVFormatContext *fmt, int video_stream,
     if (*kf_len == 0 || first_pts == AV_NOPTS_VALUE) { *kf_len = 0; return 0; }
     int64_t step = nominal_ticks(st->time_base, av_guess_frame_rate(fmt, st, NULL));
     int64_t end_pts = (last_pts <= INT64_MAX - step) ? (last_pts + step) : last_pts;
-    int64_t dur_ticks = 0;
-    if (st->duration > 0) {
-        dur_ticks = st->duration;
-    } else if (fmt->duration > 0) {
-        dur_ticks = av_rescale_q(fmt->duration, AV_TIME_BASE_Q, st->time_base);
-    }
     if (dur_ticks > 0 && first_pts <= INT64_MAX - dur_ticks) {
         int64_t dur_end = first_pts + dur_ticks;
         if (dur_end > end_pts) end_pts = dur_end;

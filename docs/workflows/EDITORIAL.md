@@ -9,3 +9,5 @@ Imports probe and fingerprint the actual linked files. Missing media requires an
 The portable format implementation is pinned to FilmCraft 8309f21a6c3f34ddf190af7fd9bfd913053a1fd5 under MIT; see `vendor/filmcraft/README.md`. No FilmCraft codecs or UI are used. Embedded AAF/OMF essence extraction is not currently exposed; the report records that loss and imports require linked original files. OMF's audio-only format limits and other unsupported format features are retained in reports.
 
 Focused checks cover format bytes, native reopening and moved-original fingerprinting. These checks do not demonstrate another NLE opening every format, native UI operation, physical playback or hardware compatibility.
+
+For stream-clip extraction and verified Kdenlive 1.1 / MLT 7.42.0 hand-off bundles, see [`docs/CLIP_WORKFLOW.md`](../CLIP_WORKFLOW.md).

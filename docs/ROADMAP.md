@@ -354,6 +354,17 @@ completion records and preparation ahead of the sound clock continue in
 
 ## R3 — finish a paying edit
 
+The native/CLI [clip-extraction and Kdenlive hand-off workflow](CLIP_WORKFLOW.md)
+adds persistent `.ebidx` seek indexing, isolated keyframe/exact scrubbing,
+keyboard-first marking in an accessible Phosphor icon-first desktop mode,
+parallel stream-copy / frame-accurate batch export with FD-only `+faststart`
+and atomic cancellation, and verified Kdenlive 1.1 / MLT 7.42.0 project export.
+[Clip-workflow evidence](evidence/clip-workflow/README.md) passes 2-hour MP4,
+1080p MP4, and cueless MKV benchmarks plus relocated `melt 7.42.0` and isolated
+headless `kdenlive 26.08.3` renders. This is partial EB-030/033/034; full
+multi-track editorial, HDR/10-bit re-encode, and paying-project release gates
+below remain open.
+
 Issue [#49](https://github.com/michaelmonetized/editbay/issues/49) /
 [PR #50](https://github.com/michaelmonetized/editbay/pull/50) adds exact native/CLI
 [range delivery](RANGE_DELIVERY.md). Twelve independent camera/six-channel slices,

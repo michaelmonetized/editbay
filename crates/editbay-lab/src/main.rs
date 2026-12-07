@@ -14,6 +14,7 @@ use tempfile::NamedTempFile;
 
 mod canonical_oracle;
 mod canonical_pcm;
+mod clip_workflow;
 mod delivery_interrupts;
 mod delivery_protocol;
 mod device_protocol;
@@ -1105,6 +1106,11 @@ fn run(args: Vec<OsString>) -> Result<()> {
         ("export-worker", 4) => {
             export_worker(Path::new(&args[1]), Path::new(&args[2]), number(&args[3])?)?
         }
+        ("clip-workflow", 4) => clip_workflow::run(
+            Path::new(&args[1]),
+            Path::new(&args[2]),
+            Path::new(&args[3]),
+        )?,
         ("--help", 0 | 1) => {
             println!(
                 "EditBay native feasibility lab\n  probe SOURCE FRAME_LIMIT\n  media-ingest SOURCE\n  picture-cache SOURCE\n  sound-blocks SOURCE\n  sound-blocks-worker SOURCE [WORKER_BINARY]\n  render-graph SOURCE\n  picture-worker SOURCE [WORKER_BINARY]\n  pcm-worker SOURCE [WORKER_BINARY]\n  render-graph-worker SOURCE [WORKER_BINARY]\n  evaluation SOURCE ITERATIONS [SYNTHETIC_INDEX_PICTURES]\n  playback SOURCE SECONDS\n  export SOURCE NEW_MKV FRAME_LIMIT\n  cancel-export SOURCE NEW_MKV FRAME_LIMIT CANCEL_MS\n  runtime-info ORT_LIBRARY\n  inventory MEDIA_DIRECTORY NEW_JSON_REPORT\n  native-workspace APP_BINARY NEW_EVIDENCE_DIRECTORY TRIALS\n  native-media APP_BINARY CAMERA_SOURCE NEW_EVIDENCE_DIRECTORY\n  native-workspace-timing APP_BINARY NEW_EVIDENCE_DIRECTORY\n  native-workspace-errors APP_BINARY NEW_EVIDENCE_DIRECTORY\n  rvm SOURCE VERIFIED_MODEL ORT_LIBRARY FRAME_LIMIT\n  sam2 SOURCE VERIFIED_PACK ORT_LIBRARY FRAME_LIMIT X Y\n  sam2-fixture NEW_MKV"
@@ -1137,6 +1143,7 @@ fn run(args: Vec<OsString>) -> Result<()> {
             println!("  canonical-pcm SOURCE [WORKER_BINARY]");
             println!("  canonical-master PROJECT COMPOSITION MASTER NEW_DIRECTORY");
             println!("  sustain-sound SOURCE SECONDS NEW_DIRECTORY");
+            println!("  clip-workflow CLI_BINARY BENCH_DIR EVIDENCE_DIR");
             #[cfg(feature = "torch-reference")]
             println!(
                 "  rvm-parity SOURCE VERIFIED_MODEL VERIFIED_TORCHSCRIPT ORT_LIBRARY FRAME_LIMIT"

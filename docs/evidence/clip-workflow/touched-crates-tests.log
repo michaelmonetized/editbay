@@ -1,0 +1,182 @@
+=== cargo test -p editbay-core -p editbay-media -p editbay-interchange -p editbay-automation -p editbay-cli -p editbay-app -p editbay-lab --locked ===
+     Running unittests src/lib.rs (<cargo-target>/debug/deps/editbay_app-d5b8d658f388162c)
+running 42 tests
+test result: ok. 41 passed; 0 failed; 1 ignored; 0 measured; 0 filtered out; finished in 0.09s
+     Running unittests src/main.rs (<cargo-target>/debug/deps/editbay_studio-76f3bd8595f35fe0)
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/brand.rs (<cargo-target>/debug/deps/brand-12de23aedd677821)
+running 3 tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/catalog.rs (<cargo-target>/debug/deps/catalog-b987e779ff4cdf89)
+running 3 tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.06s
+     Running tests/clip_ui.rs (<cargo-target>/debug/deps/clip_ui-aa0ed9079024bbb4)
+running 1 test
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.46s
+     Running tests/media.rs (<cargo-target>/debug/deps/media-50a577433b7377c4)
+running 2 tests
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+     Running tests/workspace.rs (<cargo-target>/debug/deps/workspace-aff4dcf1a5a6645b)
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+     Running unittests src/lib.rs (<cargo-target>/debug/deps/editbay_automation-4860e4883e83bd33)
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/main.rs (<cargo-target>/debug/deps/editbay_mcp-5c98a075f5b36fcd)
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/stdio.rs (<cargo-target>/debug/deps/stdio-5bbbee591f92b762)
+running 5 tests
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+     Running unittests src/main.rs (<cargo-target>/debug/deps/editbay-ce186c1878dfb86d)
+running 2 tests
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running unittests src/install.rs (<cargo-target>/debug/deps/editbay_install-d5a64c6d068ee0b6)
+running 1 test
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/clip_workflow.rs (<cargo-target>/debug/deps/clip_workflow-df82ea8c0cd9e520)
+running 3 tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.62s
+     Running tests/compositions.rs (<cargo-target>/debug/deps/compositions-f54cbd98b4f839f5)
+running 3 tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+     Running tests/media.rs (<cargo-target>/debug/deps/media-e54592a26b417d61)
+running 3 tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+     Running tests/workflow.rs (<cargo-target>/debug/deps/workflow-4382ade614e2e93a)
+running 3 tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.81s
+     Running unittests src/lib.rs (<cargo-target>/debug/deps/editbay_core-c5eed31c90ac3bd2)
+running 5 tests
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/archive.rs (<cargo-target>/debug/deps/archive-05527c41be1f96e2)
+running 1 test
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/authoring.rs (<cargo-target>/debug/deps/authoring-4672637f5fd3bf1c)
+running 6 tests
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+     Running tests/caption_workflow.rs (<cargo-target>/debug/deps/caption_workflow-8c58db0663c9a9a7)
+running 2 tests
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/captions.rs (<cargo-target>/debug/deps/captions-1341718f35d46470)
+running 10 tests
+test result: ok. 10 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/clip_marks.rs (<cargo-target>/debug/deps/clip_marks-843605c7b25b5720)
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/commands.rs (<cargo-target>/debug/deps/commands-37a10af97fc350ce)
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/compositions.rs (<cargo-target>/debug/deps/compositions-99528803d02fbd90)
+running 15 tests
+test result: ok. 15 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.09s
+     Running tests/editorial.rs (<cargo-target>/debug/deps/editorial-eeda4bb762324570)
+running 1 test
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/hdr.rs (<cargo-target>/debug/deps/hdr-9f1b1f603ca960f2)
+running 1 test
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/hdr_metadata.rs (<cargo-target>/debug/deps/hdr_metadata-4510553533b4edfc)
+running 2 tests
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/multicam.rs (<cargo-target>/debug/deps/multicam-0e505ba864e5425a)
+running 11 tests
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/multicam_commands.rs (<cargo-target>/debug/deps/multicam_commands-02588ac8ad121aef)
+running 1 test
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/prepared.rs (<cargo-target>/debug/deps/prepared-a0f2cf1064c7900c)
+running 3 tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/recovery.rs (<cargo-target>/debug/deps/recovery-8010fa0093f079f7)
+running 16 tests
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/reference.rs (<cargo-target>/debug/deps/reference-26e7915c8c2ed73d)
+running 1 test
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/sound.rs (<cargo-target>/debug/deps/sound-6f2cfaf548f87314)
+running 14 tests
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.35s
+     Running tests/timeline.rs (<cargo-target>/debug/deps/timeline-657a6f0b63e08b0f)
+running 8 tests
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+     Running unittests src/lib.rs (<cargo-target>/debug/deps/editbay_interchange-6434ad8f4f6ef2bc)
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/editorial.rs (<cargo-target>/debug/deps/editorial-379b707202ab207d)
+running 5 tests
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
+     Running tests/kdenlive.rs (<cargo-target>/debug/deps/kdenlive-0c0158dedbc36d93)
+running 2 tests
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.37s
+     Running unittests src/main.rs (<cargo-target>/debug/deps/editbay_lab-879a178cf76e4516)
+running 6 tests
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/natural_sound.rs (<cargo-target>/debug/deps/natural_sound-41caee21050ab6e9)
+running 1 test
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 9.37s
+     Running tests/pcm_worker.rs (<cargo-target>/debug/deps/pcm_worker-474cfb7650e5f913)
+running 7 tests
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.55s
+     Running tests/picture_worker.rs (<cargo-target>/debug/deps/picture_worker-78889665f7461140)
+running 6 tests
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.26s
+     Running tests/worker.rs (<cargo-target>/debug/deps/worker-d9ec1d6c873a66ff)
+running 3 tests
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+     Running unittests src/lib.rs (<cargo-target>/debug/deps/editbay_media-5cc73b65c1a65ffc)
+running 14 tests
+test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.22s
+     Running tests/aac.rs (<cargo-target>/debug/deps/aac-f736feada2160bee)
+running 1 test
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+     Running tests/client_formats.rs (<cargo-target>/debug/deps/client_formats-e566f6fdd196446f)
+running 1 test
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.54s
+     Running tests/clip_extract.rs (<cargo-target>/debug/deps/clip_extract-7db98c41a31178d8)
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.77s
+     Running tests/clip_index.rs (<cargo-target>/debug/deps/clip_index-ffc7ef81e5826fcb)
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.68s
+     Running tests/codecs.rs (<cargo-target>/debug/deps/codecs-9658a7bf35e57cdb)
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+     Running tests/delivery.rs (<cargo-target>/debug/deps/delivery-dd74463f1a810027)
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+     Running tests/icc.rs (<cargo-target>/debug/deps/icc-235b1e3f211bcac3)
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s
+     Running tests/ingest.rs (<cargo-target>/debug/deps/ingest-4562855f68776cd4)
+running 6 tests
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+     Running tests/master_profiles.rs (<cargo-target>/debug/deps/master_profiles-f0dd3d9b175154b7)
+running 5 tests
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+     Running tests/pcm.rs (<cargo-target>/debug/deps/pcm-76c7cca53a9afa19)
+running 6 tests
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.82s
+     Running tests/pictures.rs (<cargo-target>/debug/deps/pictures-b90de737c2d20855)
+running 7 tests
+test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
+     Running tests/precision.rs (<cargo-target>/debug/deps/precision-888f34e313f4d997)
+running 4 tests
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+   Doc-tests editbay_app
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests editbay_automation
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests editbay_core
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests editbay_interchange
+running 0 tests
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+   Doc-tests editbay_media
+running 1 test
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+exit_code: 0
