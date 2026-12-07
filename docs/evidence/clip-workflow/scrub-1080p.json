@@ -1,0 +1,83 @@
+{
+  "duration_ms": 300000,
+  "fixture": "stream_5m_1080p.mp4",
+  "inflight_mid_gop_preempted": true,
+  "inflight_preemption_ms": 0.868867,
+  "keyframe_count": 150,
+  "memory": [
+    "VmHWM:\t  138112 kB",
+    "VmRSS:\t  138112 kB"
+  ],
+  "mode0_keyframe_scrub": {
+    "count": 50,
+    "max_ms": 10.256312,
+    "p50_ms": 6.972738,
+    "p95_ms": 7.789415
+  },
+  "mode1_exact_cold_gop_scrub": {
+    "count": 50,
+    "max_ms": 199.56023100000002,
+    "p50_ms": 151.124709,
+    "p95_ms": 189.48000100000002
+  },
+  "oracle_checks": [
+    {
+      "exact_rgba_match": true,
+      "ffmpeg_oracle_sha256": "4c311f766ed9288506518ae0f3ac19a4c9d4f5caeffcd08bab847ea893b82053",
+      "height": 540,
+      "ms": 25500,
+      "pts": 391680,
+      "requested_ms": 25526,
+      "requested_pts": 392079,
+      "scrubber_sha256": "4c311f766ed9288506518ae0f3ac19a4c9d4f5caeffcd08bab847ea893b82053",
+      "width": 960
+    },
+    {
+      "exact_rgba_match": true,
+      "ffmpeg_oracle_sha256": "f176c4694ec4b33c0e2cdf00f058f8f69eec850caa43fbec9dfe95f522578636",
+      "height": 540,
+      "ms": 68066,
+      "pts": 1045504,
+      "requested_ms": 68097,
+      "requested_pts": 1045969,
+      "scrubber_sha256": "f176c4694ec4b33c0e2cdf00f058f8f69eec850caa43fbec9dfe95f522578636",
+      "width": 960
+    },
+    {
+      "exact_rgba_match": true,
+      "ffmpeg_oracle_sha256": "8eaf9394d1c33d5c371abea4099bd1afb6c388eaa4fefa5d9979b7117207204e",
+      "height": 540,
+      "ms": 232300,
+      "pts": 3568128,
+      "requested_ms": 232302,
+      "requested_pts": 3568158,
+      "scrubber_sha256": "8eaf9394d1c33d5c371abea4099bd1afb6c388eaa4fefa5d9979b7117207204e",
+      "width": 960
+    }
+  ],
+  "preview_size": [
+    960,
+    540
+  ],
+  "stale_request_rejected": true,
+  "stale_request_rejection_ms": 0.001415,
+  "step_next_intra_gop": {
+    "count": 20,
+    "max_ms": 4.37929,
+    "p50_ms": 4.001215,
+    "p95_ms": 4.37929
+  },
+  "step_prev_cold_gop": {
+    "count": 10,
+    "max_ms": 259.193257,
+    "p50_ms": 252.90214100000003,
+    "p95_ms": 259.193257
+  },
+  "step_prev_lru_hit": {
+    "count": 10,
+    "max_ms": 0.092803,
+    "p50_ms": 0.08157199999999999,
+    "p95_ms": 0.092803
+  },
+  "unique_jump_targets": 50
+}

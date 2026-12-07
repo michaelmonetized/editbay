@@ -1,0 +1,20 @@
+[package]
+name = "editbay-reference"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Optional native libtorch reference comparisons for model qualification"
+
+[features]
+libtorch = []
+
+[dependencies]
+sha2.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+cc.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"

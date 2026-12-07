@@ -1,0 +1,28 @@
+[package]
+name = "editbay-lab"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Native hardware feasibility and evidence tools"
+
+[dependencies]
+editbay-delivery = { path = "../editbay-delivery" }
+editbay-core = { path = "../editbay-core" }
+editbay-reference = { path = "../editbay-reference", optional = true, features = ["libtorch"] }
+editbay-media = { path = "../editbay-media" }
+editbay-render = { path = "../editbay-render" }
+editbay-audio = { path = "../editbay-audio" }
+editbay-ai = { path = "../editbay-ai" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+uuid.workspace = true
+rustix = { workspace = true, features = ["process"] }
+
+[lints]
+workspace = true
+[features]
+torch-reference = ["dep:editbay-reference"]
+tract-reference = ["editbay-ai/tract-reference"]

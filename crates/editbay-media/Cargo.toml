@@ -1,0 +1,29 @@
+[package]
+name = "editbay-media"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Bounded native FFmpeg codec adapter"
+
+[dependencies]
+audio_thread_priority.workspace = true
+editbay-core = { path = "../editbay-core" }
+libc.workspace = true
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+uuid.workspace = true
+rustix.workspace = true
+bytemuck = "=1.25.2"
+
+[build-dependencies]
+cc.workspace = true
+pkg-config.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints.rust]
+unsafe_code = "deny"

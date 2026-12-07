@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+case "${1-}" in
+  new|info|rename|apply|timeline|build-job|archive|clips|clip-index|clip-seek|clip-marks|clip-export|migrate|frame-plan|probe-media|delivery-formats|ingest|source-profile|decode-frame|export|export-range|export-profile|captions-import|captions-export|exchange-import|exchange-export|relink|checkpoint|recoveries|recover|help|--help|-h|--version|-V)
+    exec cargo run --quiet --locked --manifest-path "$ROOT/Cargo.toml" --package editbay-cli --bin editbay -- "$@"
+    ;;
+  *)
+    exec cargo run --quiet --locked --manifest-path "$ROOT/Cargo.toml" --package editbay-app --bin editbay-studio -- "$@"
+    ;;
+esac
