@@ -34,6 +34,9 @@ const DEADLINE: Duration = Duration::from_secs(60);
 
 /// Bind the native CLI to a successful clean serialized build and CPU-only environment.
 /// Takes explicit environment paths; returns the actual executable and compiler evidence.
+/// Note: Tests calling `bound_cli()` are marked `#[ignore]` so default `cargo test` stays
+/// self-contained; run under the external receipt harness with `-- --ignored --skip hevc_main10`
+/// (unless a packaged Main10 encoder is also installed).
 fn bound_cli() -> TestResult<(PathBuf, Value)> {
     assert_eq!(std::env::var("WGPU_BACKEND").as_deref(), Ok("vulkan"));
     assert_eq!(
@@ -922,6 +925,7 @@ fn run_case_color(
 }
 
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_master_formats_dnxhr_mov_mono() -> TestResult<()> {
     run_case(
         DeliveryFormat::DnxhrHqxMov,
@@ -933,6 +937,7 @@ fn craft_video_master_formats_dnxhr_mov_mono() -> TestResult<()> {
 }
 
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_hevc_main8_mp4_mono() -> TestResult<()> {
     run_case(
         DeliveryFormat::HevcMainMp4,
@@ -944,6 +949,7 @@ fn craft_video_hevc_main8_mp4_mono() -> TestResult<()> {
 }
 
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_hevc_main8_mp4_stereo_fractional() -> TestResult<()> {
     run_case(
         DeliveryFormat::HevcMainMp4,
@@ -965,6 +971,7 @@ fn craft_video_hevc_fixture_distinguishes_absolute_source_origin() {
 }
 
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_hevc_capability_records_unavailable_before_worker() -> TestResult<()> {
     let (directory, _cleanup) = directory("hevc-capabilities")?;
     let (cli, binding) = bound_cli()?;
@@ -1035,6 +1042,7 @@ fn craft_video_hevc_main10_mp4_mono() -> TestResult<()> {
 }
 
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_vp9_webm_mono() -> TestResult<()> {
     run_case(
         DeliveryFormat::Vp9Profile2Webm,
@@ -1046,6 +1054,7 @@ fn craft_video_vp9_webm_mono() -> TestResult<()> {
 }
 
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_vp9_webm_stereo_50fps() -> TestResult<()> {
     run_case(
         DeliveryFormat::Vp9Profile2Webm,
@@ -1057,6 +1066,7 @@ fn craft_video_vp9_webm_stereo_50fps() -> TestResult<()> {
 }
 
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_vp9_webm_pq() -> TestResult<()> {
     run_case_color(
         DeliveryFormat::Vp9Profile2Webm,
@@ -1069,6 +1079,7 @@ fn craft_video_vp9_webm_pq() -> TestResult<()> {
 }
 
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_vp9_webm_hlg() -> TestResult<()> {
     run_case_color(
         DeliveryFormat::Vp9Profile2Webm,
@@ -1118,6 +1129,7 @@ fn craft_video_hevc_main10_mp4_stereo_fractional_phase() -> TestResult<()> {
     )
 }
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_master_formats_dnxhr_mov_stereo() -> TestResult<()> {
     run_case(
         DeliveryFormat::DnxhrHqxMov,
@@ -1128,6 +1140,7 @@ fn craft_video_master_formats_dnxhr_mov_stereo() -> TestResult<()> {
     )
 }
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_master_formats_dnxhr_mxf_mono() -> TestResult<()> {
     run_case(
         DeliveryFormat::DnxhrHqxMxf,
@@ -1138,6 +1151,7 @@ fn craft_video_master_formats_dnxhr_mxf_mono() -> TestResult<()> {
     )
 }
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_master_formats_dnxhr_mxf_stereo() -> TestResult<()> {
     run_case(
         DeliveryFormat::DnxhrHqxMxf,
@@ -1148,6 +1162,7 @@ fn craft_video_master_formats_dnxhr_mxf_stereo() -> TestResult<()> {
     )
 }
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_master_formats_mov_preserves_fractional_selected_sample_phase() -> TestResult<()> {
     run_case(
         DeliveryFormat::DnxhrHqxMov,
@@ -1159,6 +1174,7 @@ fn craft_video_master_formats_mov_preserves_fractional_selected_sample_phase() -
 }
 
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_master_formats_mxf_refuses_fractional_pcm_edit_before_publication() -> TestResult<()>
 {
     // FFmpeg n9.0.1 mxfenc.c:2875 injects pcm_rechunk r=rate; its default pad=1
@@ -1215,6 +1231,7 @@ fn craft_video_master_formats_mxf_refuses_fractional_pcm_edit_before_publication
 }
 
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_master_formats_refuse_nonopaque_and_pcm_headroom() -> TestResult<()> {
     let (directory, _cleanup) = directory("unsupported-signal")?;
     let (cli, binding) = bound_cli()?;

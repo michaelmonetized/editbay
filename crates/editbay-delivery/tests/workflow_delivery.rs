@@ -454,6 +454,7 @@ fn write_new(path: &Path, bytes: &[u8]) -> TestResult<()> {
 }
 
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_multicam_and_captions_deliver_verified_lossless_media_on_cpu_vulkan()
 -> TestResult<()> {
     let (cli, binding) = bound_cli()?;
@@ -978,6 +979,7 @@ fn hdr_light(code: [f64; 3], hlg: bool, white: f64) -> [f64; 3] {
 }
 
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_icc_source_float_graph_assignment_reopen_and_atomic_master() -> TestResult<()> {
     use editbay_core::{AlphaMode, WorkingGamut, source_icc_command};
     use editbay_media::PixelEncoding;
@@ -1247,6 +1249,7 @@ fn craft_video_icc_source_float_graph_assignment_reopen_and_atomic_master() -> T
 }
 
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_hdr_native_tags_float_light_and_high_depth_delivery() -> TestResult<()> {
     use editbay_core::{
         ContentLight, HdrConfiguration, HdrMetadata, MasteringDisplay, OutputTransfer, WorkingGamut,
@@ -1492,6 +1495,7 @@ fn craft_video_hdr_native_tags_float_light_and_high_depth_delivery() -> TestResu
 }
 
 #[test]
+#[ignore = "requires exact-current CLI receipt and explicit CPU Vulkan runtime"]
 fn craft_video_precision_decode_worker_store_float_graph_and_atomic_master() -> TestResult<()> {
     use editbay_core::{FrameRange, SourceRequest};
     use editbay_media::{

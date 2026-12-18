@@ -843,7 +843,7 @@ mod tests {
             240,
         )
         .unwrap();
-        assert!(pixels.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        assert!(pixels.as_chunks::<4>().0.iter().any(|pixel| pixel[3] != 0));
     }
 
     #[test]
@@ -918,10 +918,12 @@ mod tests {
             let pixels = rasterize(&mut cache, &font, &track, &[&track.cues[0]], 320, 240).unwrap();
             assert!(
                 pixels
-                    .chunks_exact(4)
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
                     .any(|pixel| pixel[0] > 0 && pixel[2] > 0)
             );
-            for (index, pixel) in pixels.chunks_exact(4).enumerate() {
+            for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
                 if pixel[3] != 0 {
                     assert!((32..288).contains(&(index % 320)));
                     assert!((24..216).contains(&(index / 320)));

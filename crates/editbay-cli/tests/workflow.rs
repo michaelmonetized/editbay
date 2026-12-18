@@ -169,3 +169,120 @@ fn killing_a_real_save_process_keeps_the_published_project_and_checkpoint_valid(
     );
     assert_eq!(load(&path).unwrap().name, "After restart");
 }
+
+#[test]
+fn editbay_install_help_and_version_exit_cleanly_without_side_effects() {
+    let installer = env!("CARGO_BIN_EXE_editbay-install");
+    let directory = tempfile::tempdir().unwrap();
+    for flag in ["--help", "-h"] {
+        let output = Command::new(installer)
+            .current_dir(directory.path())
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "editbay-install {flag} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.starts_with("Usage: editbay-install "));
+        assert!(!stdout.starts_with("EditBay "));
+        assert!(output.stderr.is_empty());
+    }
+    for flag in ["--version", "-V"] {
+        let output = Command::new(installer)
+            .current_dir(directory.path())
+            .arg(flag)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "editbay-install {flag} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            format!("editbay-install {}\n", env!("CARGO_PKG_VERSION"))
+        );
+        assert!(output.stderr.is_empty());
+    }
+    let bad = Command::new(installer)
+        .current_dir(directory.path())
+        .args(["--help", "extra"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(!directory.path().join(".install.lock").exists());
+}
+
+#[test]
+fn delivery_formats_and_lossless_solid_export_work_end_to_end_without_overwrite() {
+    use editbay_core::{Composition, Project, save_new};
+
+    let capabilities = json(run(&["delivery-formats".as_ref()]));
+    assert_eq!(capabilities["schema"], "editbay.delivery-capabilities.v1");
+    assert!(capabilities["native_runtime"].is_string());
+    let profiles = capabilities["profiles"].as_array().unwrap();
+    for expected in ["lossless_mov", "h264_mp4", "prores_mov"] {
+        assert!(
+            profiles.iter().any(|row| row["format"] == expected),
+            "missing profile {expected} in delivery-formats output"
+        );
+    }
+
+    let directory = tempdir().unwrap();
+    let project_path = directory.path().join("delivery.editbay");
+    let mut project = Project::new("Delivery Smoke").unwrap();
+    let composition: Composition = serde_json::from_value(serde_json::json!({
+        "id": "00000000-0000-0000-0000-000000000090",
+        "name": "Two-frame solid",
+        "width": 32,
+        "height": 32,
+        "frame_rate": { "numerator": 24, "denominator": 1 },
+        "duration": 2,
+        "tracks": [],
+        "nodes": [{
+            "id": "00000000-0000-0000-0000-000000000091",
+            "range": { "start": 0, "end": 2 },
+            "operation": { "kind": "solid", "rgba": [0.25, 0.5, 0.75, 1.0] },
+            "animation": []
+        }],
+        "picture": "00000000-0000-0000-0000-000000000091",
+        "audio": null
+    }))
+    .unwrap();
+    let comp_id = composition.id.to_string();
+    project.compositions.push(composition);
+    save_new(&project, &project_path).unwrap();
+
+    let output_mov = directory.path().join("solid.mov");
+    let receipt = json(run(&[
+        "export-profile".as_ref(),
+        project_path.as_os_str(),
+        comp_id.as_ref(),
+        output_mov.as_os_str(),
+        "lossless_mov".as_ref(),
+    ]));
+    assert_eq!(receipt["format"], "lossless_mov");
+    assert_eq!(receipt["profile"]["frames"], 2);
+    assert_eq!(receipt["profile"]["width"], 32);
+    assert_eq!(receipt["profile"]["height"], 32);
+    assert_eq!(receipt["pixel_sha256"], receipt["decoded_pixel_sha256"]);
+    assert_eq!(receipt["pcm_sha256"], receipt["decoded_pcm_sha256"]);
+    assert_eq!(receipt["clipped_picture_values"], 0);
+    assert!(output_mov.is_file());
+    let preserved = fs::read(&output_mov).unwrap();
+    assert!(!preserved.is_empty());
+    assert_eq!(receipt["file_bytes"].as_u64(), Some(preserved.len() as u64));
+
+    let dup = run(&[
+        "export-profile".as_ref(),
+        project_path.as_os_str(),
+        comp_id.as_ref(),
+        output_mov.as_os_str(),
+        "lossless_mov".as_ref(),
+    ]);
+    assert!(!dup.status.success());
+    assert_eq!(fs::read(&output_mov).unwrap(), preserved);
+}

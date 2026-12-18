@@ -37,29 +37,108 @@ fn run_cli(args: &[&str]) -> serde_json::Value {
     serde_json::from_slice(&out.stdout).expect("expected JSON output")
 }
 
-fn extract_case_commands(text: &str) -> BTreeSet<String> {
+fn extract_case_branch(text: &str, needle: &str) -> BTreeSet<String> {
     let line = text
         .lines()
-        .find(|l| l.contains("new|info|rename|"))
-        .expect("launcher case line not found");
-    let start = line.find("new|info|rename|").unwrap();
+        .find(|l| l.contains(needle))
+        .unwrap_or_else(|| panic!("launcher case line containing {needle:?} not found"));
+    let start = line.find(needle).unwrap();
     let rest = &line[start..];
     let end = rest.find(')').expect("closing paren in case branch");
     rest[..end].split('|').map(str::to_owned).collect()
 }
 
+fn extract_worker_flags_from_rust(text: &str) -> BTreeSet<String> {
+    let mut flags = BTreeSet::new();
+    for line in text.lines() {
+        let mut rest = line;
+        while let Some(pos) = rest.find("\"--") {
+            let after = &rest[pos + 1..];
+            if let Some(end) = after.find('"') {
+                let candidate = &after[..end];
+                if candidate.ends_with("-worker") {
+                    flags.insert(candidate.to_owned());
+                }
+                rest = &after[end + 1..];
+            } else {
+                break;
+            }
+        }
+    }
+    flags
+}
+
+fn extract_cli_subcommands_from_main(text: &str) -> BTreeSet<String> {
+    let run_fn = text
+        .split("fn run(args: &[OsString])")
+        .nth(1)
+        .expect("fn run not found in editbay-cli/src/main.rs");
+    let match_block = run_fn
+        .split("match (command, args.len()) {")
+        .nth(1)
+        .expect("command match block not found")
+        .split("fn main()")
+        .next()
+        .unwrap();
+    let mut cmds = BTreeSet::new();
+    for line in match_block.lines() {
+        let trimmed = line.trim();
+        if !trimmed.starts_with("(\"") {
+            continue;
+        }
+        let Some((lhs, _)) = trimmed.split_once("=>") else {
+            continue;
+        };
+        let mut rest = lhs;
+        while let Some(start) = rest.find('"') {
+            let after = &rest[start + 1..];
+            let Some(end) = after.find('"') else {
+                break;
+            };
+            cmds.insert(after[..end].to_owned());
+            rest = &after[end + 1..];
+        }
+    }
+    cmds
+}
+
 #[test]
 fn launcher_case_router_and_cli_help_are_in_lockstep() {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let bin_script = fs::read_to_string(repo_root.join("bin/editbay")).unwrap();
+    let bin_editbay = repo_root.join("bin/editbay");
+    let bin_mcp = repo_root.join("bin/editbay-mcp");
+    let bin_script = fs::read_to_string(&bin_editbay).unwrap();
     let install_rs =
         fs::read_to_string(repo_root.join("crates/editbay-cli/src/install.rs")).unwrap();
+    let cli_main_rs = fs::read_to_string(repo_root.join("crates/editbay-cli/src/main.rs")).unwrap();
+    let app_main_rs = fs::read_to_string(repo_root.join("crates/editbay-app/src/main.rs")).unwrap();
 
-    let bin_cmds = extract_case_commands(&bin_script);
-    let install_cmds = extract_case_commands(&install_rs);
+    // Syntax check both source-tree launchers
+    for script in [&bin_editbay, &bin_mcp] {
+        let syntax = Command::new("bash")
+            .arg("-n")
+            .arg("--")
+            .arg(script)
+            .output()
+            .unwrap();
+        assert!(
+            syntax.status.success(),
+            "bash -n failed for {}: {}",
+            script.display(),
+            String::from_utf8_lossy(&syntax.stderr)
+        );
+    }
+
+    let bin_cmds = extract_case_branch(&bin_script, "new|info|rename|");
+    let install_cmds = extract_case_branch(&install_rs, "new|info|rename|");
+    let main_cmds = extract_cli_subcommands_from_main(&cli_main_rs);
     assert_eq!(
         bin_cmds, install_cmds,
         "bin/editbay and install.rs launcher case statements diverged"
+    );
+    assert_eq!(
+        bin_cmds, main_cmds,
+        "launcher subcommands diverged from crates/editbay-cli/src/main.rs"
     );
     for required in [
         "clip-index",
@@ -77,6 +156,43 @@ fn launcher_case_router_and_cli_help_are_in_lockstep() {
             "launcher missing required command {required}"
         );
     }
+
+    // Worker-flag parity across bin/editbay, install.rs, editbay-app, and editbay-cli
+    let mut bin_workers = extract_case_branch(&bin_script, "--sound-device-worker|");
+    let mut install_workers = extract_case_branch(&install_rs, "--sound-device-worker|");
+    assert!(
+        bin_workers.remove("--"),
+        "bin/editbay worker/passthrough arm must accept --"
+    );
+    assert!(
+        install_workers.remove("--"),
+        "install.rs worker/passthrough arm must accept --"
+    );
+    let app_workers = extract_worker_flags_from_rust(&app_main_rs);
+    let cli_workers = extract_worker_flags_from_rust(&cli_main_rs);
+    assert_eq!(bin_workers, install_workers);
+    assert_eq!(bin_workers, app_workers);
+    assert_eq!(bin_workers, cli_workers);
+    assert_eq!(bin_workers.len(), 7);
+
+    // Unknown options must fail closed with exit 2 without invoking Cargo or studio
+    let bad_editbay = Command::new(&bin_editbay)
+        .arg("--nonexistent-option")
+        .output()
+        .unwrap();
+    assert_eq!(bad_editbay.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_editbay.stderr).contains("unknown option"));
+
+    let mcp_help = Command::new(&bin_mcp).arg("--help").output().unwrap();
+    assert!(mcp_help.status.success());
+    assert!(String::from_utf8_lossy(&mcp_help.stdout).contains("editbay-mcp"));
+
+    let bad_mcp = Command::new(&bin_mcp)
+        .arg("--nonexistent-option")
+        .output()
+        .unwrap();
+    assert_eq!(bad_mcp.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_mcp.stderr).contains("unknown option"));
 
     // Verify help, -V, and per-subcommand --help exit cleanly
     for args in [

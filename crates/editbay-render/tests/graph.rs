@@ -245,7 +245,69 @@ fn signed_gamut_display_output_and_rebind_keep_working_content_separate() {
     let linear = worker
         .render(id(100), SourcePosition::new(0, 1).unwrap(), false)
         .unwrap();
-    assert!(worker.convert(&linear, ImageBoundary::Output).is_err());
+    assert!(Arc::ptr_eq(p3.image(), linear.image()));
+    let pq = worker.convert(&linear, ImageBoundary::Output).unwrap();
+    assert_eq!(
+        pq.image().interpretation(),
+        (
+            FloatPrecision::Full,
+            WorkingGamut::Bt709,
+            OutputTransfer::Pq
+        )
+    );
+    assert!(!Arc::ptr_eq(output.image(), pq.image()));
+    let p3_red_in_bt709 = 1.224_940_176_280_559_3_f64;
+    let ref_white = f64::from(project.color.hdr.reference_white_nits);
+    let pq_encode = |v: f64| -> f32 {
+        let y = (v.max(0.) * (ref_white / 10_000.)).powf(2610. / 16_384.);
+        (((3424. / 4096.) + (2413. / 128.) * y) / (1. + (2392. / 128.) * y)).powf(2523. / 32.)
+            as f32
+    };
+    close(
+        &worker.readback(&pq).unwrap(),
+        &repeated([
+            pq_encode(p3_red_in_bt709) * 0.5,
+            pq_encode(0.) * 0.5,
+            pq_encode(0.) * 0.5,
+            0.5,
+        ]),
+        0.00002,
+    );
+    assert!(worker.convert(&pq, ImageBoundary::Output).is_err());
+    project.rename("HLG output").unwrap();
+    project.color.output_transfer = OutputTransfer::Hlg;
+    worker
+        .rebind(snapshot(project.clone()), Cancellation::new().unwrap())
+        .unwrap();
+    let linear_hlg = worker
+        .render(id(100), SourcePosition::new(0, 1).unwrap(), false)
+        .unwrap();
+    assert!(Arc::ptr_eq(p3.image(), linear_hlg.image()));
+    let hlg = worker.convert(&linear_hlg, ImageBoundary::Output).unwrap();
+    assert_eq!(
+        hlg.image().interpretation(),
+        (
+            FloatPrecision::Full,
+            WorkingGamut::Bt709,
+            OutputTransfer::Hlg
+        )
+    );
+    assert!(!Arc::ptr_eq(pq.image(), hlg.image()));
+    let peak = f64::from(project.color.hdr.peak_nits);
+    let gamma = 1.2 + 0.42 * (peak / 1000.).log10();
+    let display_r = p3_red_in_bt709 * (ref_white / peak);
+    let lum = display_r * 0.2126;
+    let scene_r = display_r * lum.powf((1. - gamma) / gamma);
+    let a = 0.17883277_f64;
+    let b = 1. - 4. * a;
+    let c = 0.5 - a * (4. * a).ln();
+    let hlg_r = (a * (12. * scene_r - b).ln() + c) as f32;
+    close(
+        &worker.readback(&hlg).unwrap(),
+        &repeated([hlg_r * 0.5, 0., 0., 0.5]),
+        0.00002,
+    );
+    assert!(worker.convert(&hlg, ImageBoundary::Output).is_err());
     let foreign = renderer(project)
         .render(id(100), SourcePosition::new(0, 1).unwrap(), false)
         .unwrap();
@@ -1006,7 +1068,14 @@ fn nested_transparent_images_propagate_through_validated_operations_and_profiles
         let blank = worker
             .render(id(101), SourcePosition::new(1, 1).unwrap(), false)
             .unwrap();
-        assert!(worker.convert(&blank, ImageBoundary::Output).is_err());
+        let pq = worker.convert(&blank, ImageBoundary::Output).unwrap();
+        assert_eq!(
+            pq.image().interpretation(),
+            (precision, WorkingGamut::Bt2020, OutputTransfer::Pq)
+        );
+        assert!(!Arc::ptr_eq(output.image(), pq.image()));
+        close(&worker.readback(&pq).unwrap(), &repeated([0.; 4]), 0.);
+        assert!(worker.convert(&pq, ImageBoundary::Output).is_err());
         project.compositions[1].nodes[1].operation = NodeOperation::Transform {
             image: id(3),
             translation: [0., 0.],

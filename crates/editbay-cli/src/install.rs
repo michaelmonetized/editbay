@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
+    ffi::OsString,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     os::unix::fs::{PermissionsExt, symlink},
@@ -10,6 +11,35 @@ use std::{
     process::ExitCode,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+
+const USAGE: &str = "Usage: editbay-install pack BUILD NEW_BUNDLE VERSION | install BUNDLE PREFIX MANIFEST_SHA256 | rollback PREFIX | verify PREFIX";
+
+const LAUNCHER_SCRIPT: &str = r#"#!/bin/sh
+set -eu
+script_path=$(readlink -e -- "$0")
+release_dir=$(CDPATH= cd -- "$(dirname -- "$script_path")/.." && pwd -P)
+export LD_LIBRARY_PATH="$release_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PIPEWIRE_MODULE_DIR="$release_dir/lib/pipewire-0.3"
+export EDITBAY_TITLE_FONT="$release_dir/share/fonts/LiberationSans-Regular.ttf"
+export SPA_PLUGIN_DIR="$release_dir/lib/spa-0.2"
+export PIPEWIRE_CONFIG_DIR="$release_dir/share/pipewire"
+case "${1-}" in
+  new|info|rename|apply|timeline|build-job|archive|clips|clip-index|clip-seek|clip-marks|clip-export|migrate|frame-plan|probe-media|delivery-formats|ingest|source-profile|decode-frame|export|export-range|export-profile|captions-import|captions-export|exchange-import|exchange-export|relink|checkpoint|recoveries|recover|help|--help|-h|--version|-V)
+    exec "$release_dir/bin/editbay-cli" "$@"
+    ;;
+  --sound-device-worker|--delivery-worker|--pcm-worker|--picture-worker|--clip-worker|--clip-export-worker|--media-worker|--)
+    exec "$release_dir/bin/editbay-studio" "$@"
+    ;;
+  -*)
+    printf 'editbay: unknown option: %s\n' "$1" >&2
+    printf "Run 'editbay --help' for usage.\n" >&2
+    exit 2
+    ;;
+  *)
+    exec "$release_dir/bin/editbay-studio" "$@"
+    ;;
+esac
+"#;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -333,8 +363,7 @@ fn pack(build: &Path, destination: &Path, version: &str) -> Result<String> {
         destination.join("share/editbay/audio/asahi-speaker-headroom.conf"),
         include_bytes!("../../../assets/audio/asahi-speaker-headroom.conf"),
     )?;
-    let launcher = "#!/bin/sh\nset -eu\nrelease_dir=$(CDPATH= cd -- \"$(dirname -- \"$(readlink -f -- \"$0\")\")/..\" && pwd -P)\nexport LD_LIBRARY_PATH=\"$release_dir/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\"\nexport PIPEWIRE_MODULE_DIR=\"$release_dir/lib/pipewire-0.3\"\nexport EDITBAY_TITLE_FONT=\"$release_dir/share/fonts/LiberationSans-Regular.ttf\"\nexport SPA_PLUGIN_DIR=\"$release_dir/lib/spa-0.2\"\nexport PIPEWIRE_CONFIG_DIR=\"$release_dir/share/pipewire\"\ncase ${1-} in\n  new|info|rename|apply|timeline|build-job|archive|clips|clip-index|clip-seek|clip-marks|clip-export|migrate|frame-plan|probe-media|delivery-formats|ingest|source-profile|decode-frame|export|export-range|export-profile|captions-import|captions-export|exchange-import|exchange-export|relink|checkpoint|recoveries|recover|help|--help|-h|--version|-V) exec \"$release_dir/bin/editbay-cli\" \"$@\" ;;\n  *) exec \"$release_dir/bin/editbay-studio\" \"$@\" ;;\nesac\n";
-    fs::write(destination.join("bin/editbay"), launcher)?;
+    fs::write(destination.join("bin/editbay"), LAUNCHER_SCRIPT)?;
     fs::set_permissions(
         destination.join("bin/editbay"),
         fs::Permissions::from_mode(0o755),
@@ -616,9 +645,8 @@ fn collect(root: &Path, directory: &Path, paths: &mut Vec<PathBuf>, depth: usize
 
 /// Dispatch one locked install, rollback or verification request.
 /// Takes process arguments; returns a printable result or visible error.
-fn run() -> Result<String> {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if let [action, build, destination, version] = args.as_slice()
+fn run(args: &[OsString]) -> Result<String> {
+    if let [action, build, destination, version] = args
         && action == "pack"
     {
         return pack(
@@ -627,11 +655,11 @@ fn run() -> Result<String> {
             version.to_str().ok_or("Version must be UTF-8")?,
         );
     }
-    let (action, prefix) = match args.as_slice() {
+    let (action, prefix) = match args {
         [action, _, prefix, _] if action == "install" => ("install", PathBuf::from(prefix)),
         [action, prefix] if action == "rollback" => ("rollback", PathBuf::from(prefix)),
         [action, prefix] if action == "verify" => ("verify", PathBuf::from(prefix)),
-        _ => return Err("Usage: editbay-install pack BUILD NEW_BUNDLE VERSION | install BUNDLE PREFIX MANIFEST_SHA256 | rollback PREFIX | verify PREFIX".into()),
+        _ => return Err(USAGE.into()),
     };
     fs::create_dir_all(&prefix)?;
     let prefix = fs::canonicalize(prefix)?;
@@ -660,7 +688,18 @@ fn run() -> Result<String> {
     }
 }
 fn main() -> ExitCode {
-    match run() {
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    if let [arg] = args.as_slice() {
+        if arg == "--help" || arg == "-h" {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        if arg == "--version" || arg == "-V" {
+            println!("editbay-install {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
+        }
+    }
+    match run(&args) {
         Ok(version) => {
             println!("EditBay {version}");
             ExitCode::SUCCESS
@@ -740,5 +779,105 @@ mod tests {
             "User data remains unchanged"
         );
         assert!(prefix.join("versions/b").exists());
+    }
+
+    #[test]
+    fn embedded_posix_launcher_passes_syntax_and_routes_flags_safely() {
+        let directory = tempfile::tempdir().unwrap();
+        let bin = directory.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let launcher = bin.join("editbay");
+        fs::write(&launcher, LAUNCHER_SCRIPT).unwrap();
+        fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let syntax = std::process::Command::new("sh")
+            .arg("-n")
+            .arg("--")
+            .arg(&launcher)
+            .output()
+            .unwrap();
+        assert!(
+            syntax.status.success(),
+            "embedded launcher failed sh -n: {}",
+            String::from_utf8_lossy(&syntax.stderr)
+        );
+
+        let stub = "#!/bin/sh\nprintf '%s' \"$0\"\nfor arg in \"$@\"; do printf '|%s' \"$arg\"; done\nprintf '\\n'\n";
+        for target in ["editbay-cli", "editbay-studio"] {
+            let path = bin.join(target);
+            fs::write(&path, stub).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let symlink_path = directory.path().join("editbay-link");
+        symlink(&launcher, &symlink_path).unwrap();
+
+        let invoke = |args: &[&str]| {
+            std::process::Command::new(&symlink_path)
+                .args(args)
+                .output()
+                .unwrap()
+        };
+
+        let no_args = invoke(&[]);
+        assert!(no_args.status.success());
+        assert!(
+            String::from_utf8_lossy(&no_args.stdout)
+                .trim()
+                .ends_with("/bin/editbay-studio")
+        );
+
+        let cli = invoke(&["--version"]);
+        assert!(cli.status.success());
+        assert!(
+            String::from_utf8_lossy(&cli.stdout)
+                .trim()
+                .ends_with("/bin/editbay-cli|--version")
+        );
+
+        for worker in [
+            "--sound-device-worker",
+            "--delivery-worker",
+            "--pcm-worker",
+            "--picture-worker",
+            "--clip-worker",
+            "--clip-export-worker",
+            "--media-worker",
+        ] {
+            let out = invoke(&[worker]);
+            assert!(out.status.success(), "worker {worker} failed");
+            assert!(
+                String::from_utf8_lossy(&out.stdout)
+                    .trim()
+                    .ends_with(&format!("/bin/editbay-studio|{worker}"))
+            );
+        }
+
+        let bare_sep = invoke(&["--"]);
+        assert!(bare_sep.status.success());
+        assert!(
+            String::from_utf8_lossy(&bare_sep.stdout)
+                .trim()
+                .ends_with("/bin/editbay-studio|--")
+        );
+
+        let dash_file = invoke(&["--", "-weird file.mp4", "second.mp4"]);
+        assert!(dash_file.status.success());
+        assert!(
+            String::from_utf8_lossy(&dash_file.stdout)
+                .trim()
+                .ends_with("/bin/editbay-studio|--|-weird file.mp4|second.mp4")
+        );
+
+        let literal_worker = invoke(&["--", "--media-worker"]);
+        assert!(literal_worker.status.success());
+        assert!(
+            String::from_utf8_lossy(&literal_worker.stdout)
+                .trim()
+                .ends_with("/bin/editbay-studio|--|--media-worker")
+        );
+
+        let unknown = invoke(&["--nonexistent-option"]);
+        assert_eq!(unknown.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&unknown.stderr).contains("unknown option"));
     }
 }
