@@ -27,6 +27,7 @@ typedef struct {
     AVStream *stream;
     AVPacket *packet;
     AVFrame *frame;
+    AVFrame *input_frame;
     int64_t frames;
     AVCodecContext *audio;
     AVStream *sound;
@@ -100,6 +101,7 @@ int eb_delivery_available(int encoding) {
 void eb_writer_close(EBWriter *w) {
     if (!w) return;
     av_frame_free(&w->frame);
+    av_frame_free(&w->input_frame);
     av_frame_free(&w->samples);
     av_packet_free(&w->packet);
     avcodec_free_context(&w->codec);
@@ -143,7 +145,9 @@ static EBWriter *writer_open(int descriptor, int width, int height, int num, int
     if (!w) goto failed;
     w->cancel = cancel;
     w->encoding = encoding;
-    if (encoding < 0 || encoding > 8) { ret = AVERROR(EINVAL); goto failed; }
+    if (encoding < 0 || encoding > 8 || width <= 0 || height <= 0 || width > 8192 || height > 8192) {
+        ret = AVERROR(EINVAL); goto failed;
+    }
     int dnx = encoding == 4 || encoding == 5;
     int hevc = encoding == 6 || encoding == 8;
     int vp9 = encoding == 7;
@@ -267,9 +271,21 @@ static EBWriter *writer_open(int descriptor, int width, int height, int num, int
     w->frame->color_trc = w->codec->color_trc;
     w->frame->colorspace = w->codec->colorspace;
     w->frame->alpha_mode = w->codec->alpha_mode;
-    if ((ret = av_frame_get_buffer(w->frame, 32)) < 0) goto failed;
+    if ((ret = av_frame_get_buffer(w->frame, 64)) < 0) goto failed;
     if (encoding == 1 || encoding == 2 || dnx || yuv10) {
-        w->conversion = sws_getContext(width, height, dnx || yuv10 ? AV_PIX_FMT_RGBA64LE : AV_PIX_FMT_RGBA, width, height,
+        enum AVPixelFormat src_fmt = (dnx || yuv10) ? AV_PIX_FMT_RGBA64LE : AV_PIX_FMT_RGBA;
+        w->input_frame = av_frame_alloc();
+        if (!w->input_frame) { ret = AVERROR(ENOMEM); goto failed; }
+        w->input_frame->format = src_fmt;
+        w->input_frame->width = width;
+        w->input_frame->height = height;
+        if ((ret = av_frame_get_buffer(w->input_frame, 64)) < 0) goto failed;
+        for (int i = 0; i < AV_NUM_DATA_POINTERS; i++) {
+            if (w->input_frame->buf[i] && w->input_frame->buf[i]->data && w->input_frame->buf[i]->size) {
+                memset(w->input_frame->buf[i]->data, 0, w->input_frame->buf[i]->size);
+            }
+        }
+        w->conversion = sws_getContext(width, height, src_fmt, width, height,
             w->codec->pix_fmt, SWS_BICUBIC, NULL, NULL, NULL);
         if (!w->conversion) { ret = AVERROR(ENOMEM); goto failed; }
         const int *coefficients = sws_getCoefficients(w->codec->colorspace == AVCOL_SPC_BT2020_NCL ? SWS_CS_BT2020 : SWS_CS_ITU709);
@@ -319,31 +335,47 @@ static int packets(EBWriter *w, AVCodecContext *codec, AVStream *stream) {
 }
 
 int eb_writer_frame(EBWriter *w, const uint8_t *rgba, size_t length) {
+    if (!w || !rgba) return AVERROR(EINVAL);
     if (w->cancel && eb_cancelled(w->cancel)) return AVERROR_EXIT;
+    if (w->codec->width <= 0 || w->codec->height <= 0 ||
+        w->codec->width > 8192 || w->codec->height > 8192) return AVERROR(EINVAL);
     int bytes = w->encoding >= 3 ? 8 : 4;
-    if (length != (size_t)w->codec->width * w->codec->height * bytes) return AVERROR(EINVAL);
+    size_t row_bytes = (size_t)w->codec->width * (size_t)bytes;
+    size_t expected_length = row_bytes * (size_t)w->codec->height;
+    if (length != expected_length) return AVERROR(EINVAL);
     if (w->encoding >= 4) for (size_t i = 6; i < length; i += 8)
         if (rgba[i] != 255 || rgba[i+1] != 255) return AVERROR(EINVAL);
     int ret = av_frame_make_writable(w->frame);
     if (ret < 0) return ret;
     if (w->conversion) {
-        const uint8_t *input[] = {rgba};
-        int stride[] = {w->codec->width * bytes};
-        ret = sws_scale(w->conversion, input, stride, 0, w->codec->height,
+        if (!w->input_frame || !w->input_frame->data[0] || w->input_frame->linesize[0] < 0 ||
+            (size_t)w->input_frame->linesize[0] < row_bytes) return AVERROR(EIO);
+        size_t input_stride = (size_t)w->input_frame->linesize[0];
+        for (int y = 0; y < w->codec->height; y++) {
+            memcpy(w->input_frame->data[0] + (size_t)y * input_stride,
+                rgba + (size_t)y * row_bytes, row_bytes);
+        }
+        ret = sws_scale(w->conversion, (const uint8_t * const *)w->input_frame->data,
+            w->input_frame->linesize, 0, w->codec->height,
             w->frame->data, w->frame->linesize);
         if (ret != w->codec->height) return ret < 0 ? ret : AVERROR(EINVAL);
-    } else for (int y = 0; y < w->codec->height; y++) {
-        uint8_t *row = w->frame->data[0] + y * w->frame->linesize[0];
-        const uint8_t *source = rgba + (size_t)y * w->codec->width * bytes;
-        if (w->encoding == 3) {
-            for (int x = 0; x < w->codec->width * 4; x++) {
-                row[x*2] = source[x*2+1]; row[x*2+1] = source[x*2];
+    } else {
+        if (!w->frame->data[0] || w->frame->linesize[0] < 0 ||
+            (size_t)w->frame->linesize[0] < row_bytes) return AVERROR(EIO);
+        size_t dst_stride = (size_t)w->frame->linesize[0];
+        for (int y = 0; y < w->codec->height; y++) {
+            uint8_t *row = w->frame->data[0] + (size_t)y * dst_stride;
+            const uint8_t *source = rgba + (size_t)y * row_bytes;
+            if (w->encoding == 3) {
+                for (int x = 0; x < w->codec->width * 4; x++) {
+                    row[x*2] = source[x*2+1]; row[x*2+1] = source[x*2];
+                }
+            } else if (w->codec->pix_fmt == AV_PIX_FMT_RGBA) {
+                memcpy(row, source, row_bytes);
+            } else for (int x = 0; x < w->codec->width; x++) {
+                row[x*4] = source[x*4+2]; row[x*4+1] = source[x*4+1];
+                row[x*4+2] = source[x*4]; row[x*4+3] = source[x*4+3];
             }
-        } else if (w->codec->pix_fmt == AV_PIX_FMT_RGBA) {
-            memcpy(row, source, (size_t)w->codec->width * 4);
-        } else for (int x = 0; x < w->codec->width; x++) {
-            row[x*4] = source[x*4+2]; row[x*4+1] = source[x*4+1];
-            row[x*4+2] = source[x*4]; row[x*4+3] = source[x*4+3];
         }
     }
     w->frame->pts = w->frames++;

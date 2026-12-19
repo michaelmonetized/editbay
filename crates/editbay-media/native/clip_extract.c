@@ -1142,13 +1142,15 @@ static int eb_vconv_convert(EBVideoConverter *c, const AVFrame *src, AVFrame *ds
         av_image_copy_plane(dst->data[2], dst->linesize[2],
             src->data[2], src->linesize[2], copy_cw, copy_ch);
         if (c->padded) {
+            if (!dst->data[0] || dst->linesize[0] < c->enc_w) return AVERROR(EIO);
+            size_t dst_stride = (size_t)dst->linesize[0];
             if (c->enc_w > c->src_w) {
                 for (int y = 0; y < c->src_h; y++) {
-                    dst->data[0][y * dst->linesize[0] + c->src_w] = black_y;
+                    dst->data[0][(size_t)y * dst_stride + (size_t)c->src_w] = black_y;
                 }
             }
             if (c->enc_h > c->src_h) {
-                memset(dst->data[0] + c->src_h * dst->linesize[0], black_y, (size_t)c->enc_w);
+                memset(dst->data[0] + (size_t)c->src_h * dst_stride, black_y, (size_t)c->enc_w);
             }
         }
         return 0;
@@ -1174,8 +1176,10 @@ static int eb_vconv_convert(EBVideoConverter *c, const AVFrame *src, AVFrame *ds
             c->last_src_range = src_range;
             c->last_spc = src_spc;
         }
-        sws_scale(c->sws, (const uint8_t *const *)src->data, src->linesize,
+        int rows = sws_scale(c->sws, (const uint8_t *const *)src->data, src->linesize,
             0, src->height, dst->data, dst->linesize);
+        if (rows < 0) return rows;
+        if (rows != c->enc_h) return AVERROR(EIO);
         return 0;
     }
 
@@ -1188,8 +1192,16 @@ static int eb_vconv_convert(EBVideoConverter *c, const AVFrame *src, AVFrame *ds
         c->tmp_444->format = AV_PIX_FMT_YUV444P;
         c->tmp_444->width = c->enc_w;
         c->tmp_444->height = c->enc_h;
-        ret = av_frame_get_buffer(c->tmp_444, 32);
-        if (ret < 0) return ret;
+        ret = av_frame_get_buffer(c->tmp_444, 64);
+        if (ret < 0) {
+            av_frame_free(&c->tmp_444);
+            return ret;
+        }
+        for (int i = 0; i < AV_NUM_DATA_POINTERS; i++) {
+            if (c->tmp_444->buf[i] && c->tmp_444->buf[i]->data && c->tmp_444->buf[i]->size) {
+                memset(c->tmp_444->buf[i]->data, 0, c->tmp_444->buf[i]->size);
+            }
+        }
     }
     if (need_reinit) {
         sws_freeContext(c->sws);
@@ -1212,24 +1224,35 @@ static int eb_vconv_convert(EBVideoConverter *c, const AVFrame *src, AVFrame *ds
         c->last_spc = src_spc;
     }
 
-    sws_scale(c->sws, (const uint8_t *const *)src->data, src->linesize,
-        0, src->height, c->tmp_444->data, c->tmp_444->linesize);
+    for (int p = 0; p < 3; p++) {
+        if (!c->tmp_444->data[p] || c->tmp_444->linesize[p] < c->enc_w) return AVERROR(EIO);
+    }
 
+    int rows = sws_scale(c->sws, (const uint8_t *const *)src->data, src->linesize,
+        0, src->height, c->tmp_444->data, c->tmp_444->linesize);
+    if (rows < 0) return rows;
+    if (rows != c->src_h) return AVERROR(EIO);
+
+    size_t s0 = (size_t)c->tmp_444->linesize[0];
+    size_t s1 = (size_t)c->tmp_444->linesize[1];
+    size_t s2 = (size_t)c->tmp_444->linesize[2];
     if (c->enc_w > c->src_w) {
         for (int y = 0; y < c->src_h; y++) {
-            c->tmp_444->data[0][y * c->tmp_444->linesize[0] + c->src_w] = black_y;
-            c->tmp_444->data[1][y * c->tmp_444->linesize[1] + c->src_w] = black_uv;
-            c->tmp_444->data[2][y * c->tmp_444->linesize[2] + c->src_w] = black_uv;
+            c->tmp_444->data[0][(size_t)y * s0 + (size_t)c->src_w] = black_y;
+            c->tmp_444->data[1][(size_t)y * s1 + (size_t)c->src_w] = black_uv;
+            c->tmp_444->data[2][(size_t)y * s2 + (size_t)c->src_w] = black_uv;
         }
     }
     if (c->enc_h > c->src_h) {
-        memset(c->tmp_444->data[0] + c->src_h * c->tmp_444->linesize[0], black_y, (size_t)c->enc_w);
-        memset(c->tmp_444->data[1] + c->src_h * c->tmp_444->linesize[1], black_uv, (size_t)c->enc_w);
-        memset(c->tmp_444->data[2] + c->src_h * c->tmp_444->linesize[2], black_uv, (size_t)c->enc_w);
+        memset(c->tmp_444->data[0] + (size_t)c->src_h * s0, black_y, (size_t)c->enc_w);
+        memset(c->tmp_444->data[1] + (size_t)c->src_h * s1, black_uv, (size_t)c->enc_w);
+        memset(c->tmp_444->data[2] + (size_t)c->src_h * s2, black_uv, (size_t)c->enc_w);
     }
 
-    sws_scale(c->sws_444_to_420, (const uint8_t *const *)c->tmp_444->data, c->tmp_444->linesize,
+    rows = sws_scale(c->sws_444_to_420, (const uint8_t *const *)c->tmp_444->data, c->tmp_444->linesize,
         0, c->enc_h, dst->data, dst->linesize);
+    if (rows < 0) return rows;
+    if (rows != c->enc_h) return AVERROR(EIO);
     return 0;
 }
 
@@ -1811,7 +1834,7 @@ int eb_clip_extract_accurate(
     enc_v_frame->colorspace = dst_spc;
     enc_v_frame->color_primaries = dst_pri;
     enc_v_frame->color_trc = dst_trc;
-    ret = av_frame_get_buffer(enc_v_frame, 32);
+    ret = av_frame_get_buffer(enc_v_frame, 64);
     if (ret < 0) goto cleanup;
 
     vconv.src_w = src_w;

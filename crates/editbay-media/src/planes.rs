@@ -397,6 +397,109 @@ pub(crate) fn receive(socket: &mut UnixStream) -> Result<Option<(Vec<u8>, Option
 }
 
 #[cfg(test)]
+/// Page-guarded test buffer placing the exact `len`-byte payload flush against a
+/// trailing `PROT_NONE` page, with at least 256 leading `0xa5` sentinel bytes.
+/// Any single-byte SIMD over-read or over-write past the payload immediately
+/// faults with SIGSEGV instead of silently grazing adjacent heap memory.
+pub(crate) struct RightGuardedBuf {
+    base: NonNull<u8>,
+    map_len: usize,
+    offset: usize,
+    len: usize,
+}
+
+#[cfg(test)]
+impl RightGuardedBuf {
+    pub(crate) const SENTINEL: u8 = 0xa5;
+    const MIN_LEADING_GUARD: usize = 256;
+
+    pub(crate) fn new(len: usize, fill: u8) -> Self {
+        assert!(
+            len > 0 && len <= isize::MAX as usize,
+            "invalid guarded length {len}"
+        );
+        let raw_page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let page_size = usize::try_from(raw_page)
+            .ok()
+            .filter(|&ps| ps > 0)
+            .expect("valid POSIX page size");
+        let data_bytes = len
+            .checked_add(Self::MIN_LEADING_GUARD)
+            .and_then(|v| v.checked_next_multiple_of(page_size))
+            .expect("guarded mapping data size overflow");
+        let map_len = data_bytes
+            .checked_add(page_size)
+            .expect("guarded mapping total size overflow");
+        let raw = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                map_len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(
+            raw,
+            libc::MAP_FAILED,
+            "mmap failed: {}",
+            std::io::Error::last_os_error()
+        );
+        let Some(base) = NonNull::new(raw.cast::<u8>()) else {
+            unsafe {
+                libc::munmap(raw, map_len);
+            }
+            panic!("mmap returned null mapping");
+        };
+        let guard_ptr = unsafe { base.as_ptr().add(data_bytes) };
+        if unsafe { libc::mprotect(guard_ptr.cast(), page_size, libc::PROT_NONE) } != 0 {
+            let err = std::io::Error::last_os_error();
+            unsafe {
+                libc::munmap(base.as_ptr().cast(), map_len);
+            }
+            panic!("mprotect(PROT_NONE) failed: {err}");
+        }
+        let offset = data_bytes - len;
+        unsafe {
+            std::ptr::write_bytes(base.as_ptr(), Self::SENTINEL, offset);
+            std::ptr::write_bytes(base.as_ptr().add(offset), fill, len);
+        }
+        Self {
+            base,
+            map_len,
+            offset,
+            len,
+        }
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(self.base.as_ptr().add(self.offset), self.len) }
+    }
+
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(self.base.as_ptr().add(self.offset), self.len) }
+    }
+
+    pub(crate) fn assert_leading_untouched(&self, context: &str) {
+        let leading = unsafe { std::slice::from_raw_parts(self.base.as_ptr(), self.offset) };
+        assert!(
+            leading.iter().all(|&b| b == Self::SENTINEL),
+            "leading guard bytes corrupted ({context})"
+        );
+    }
+}
+
+#[cfg(test)]
+impl Drop for RightGuardedBuf {
+    fn drop(&mut self) {
+        unsafe {
+            libc::munmap(self.base.as_ptr().cast(), self.map_len);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]

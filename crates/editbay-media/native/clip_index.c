@@ -664,6 +664,7 @@ typedef struct {
     AVFrame *frame;
     AVFrame *prev_frame;
     AVFrame *pending_frame;
+    AVFrame *converted;
     struct SwsContext *sws;
     int stream;
     int dst_width;
@@ -710,6 +711,7 @@ void eb_scrubber_close(EBScrubber *s) {
     av_frame_free(&s->frame);
     av_frame_free(&s->prev_frame);
     av_frame_free(&s->pending_frame);
+    av_frame_free(&s->converted);
     av_packet_free(&s->packet);
     avcodec_free_context(&s->codec);
     eb_input_close(&s->input);
@@ -841,12 +843,17 @@ static enum AVPixelFormat normalize_yuvj(enum AVPixelFormat fmt, int *full_range
 
 static int scale_frame_to_rgba(EBScrubber *s, AVFrame *f, uint8_t *rgba_out,
     size_t capacity, int fast_scale) {
-    if (!f || !rgba_out) return AVERROR(EINVAL);
+    if (!s || !f || !f->data[0] || !rgba_out) return AVERROR(EINVAL);
     if (f->width <= 0 || f->height <= 0 || f->width > 8192 || f->height > 8192 ||
         (int64_t)f->width * (int64_t)f->height > 67108864LL) {
         return AVERROR(EINVAL);
     }
-    size_t needed = (size_t)s->dst_width * (size_t)s->dst_height * 4u;
+    if (s->dst_width <= 0 || s->dst_height <= 0 || s->dst_width > 8192 || s->dst_height > 8192 ||
+        (int64_t)s->dst_width * (int64_t)s->dst_height > 67108864LL) {
+        return AVERROR(EINVAL);
+    }
+    size_t row_bytes = (size_t)s->dst_width * 4u;
+    size_t needed = row_bytes * (size_t)s->dst_height;
     if (capacity < needed) return AVERROR(ENOBUFS);
 
     int full_range = (f->color_range == AVCOL_RANGE_JPEG);
@@ -897,12 +904,41 @@ static int scale_frame_to_rgba(EBScrubber *s, AVFrame *f, uint8_t *rgba_out,
         s->sws_flags = flags;
     }
 
-    uint8_t *dst_planes[4] = { rgba_out, NULL, NULL, NULL };
-    int dst_linesize[4] = { s->dst_width * 4, 0, 0, 0 };
+    if (s->converted && (!s->converted->data[0] ||
+            s->converted->format != AV_PIX_FMT_RGBA ||
+            s->converted->width != s->dst_width ||
+            s->converted->height != s->dst_height)) {
+        av_frame_free(&s->converted);
+    }
+    if (!s->converted) {
+        s->converted = av_frame_alloc();
+        if (!s->converted) return AVERROR(ENOMEM);
+        s->converted->format = AV_PIX_FMT_RGBA;
+        s->converted->width = s->dst_width;
+        s->converted->height = s->dst_height;
+        int ret = av_frame_get_buffer(s->converted, 64);
+        if (ret < 0) {
+            av_frame_free(&s->converted);
+            return ret;
+        }
+    }
+    if (!s->converted->data[0] || s->converted->linesize[0] < 0 ||
+        (size_t)s->converted->linesize[0] < row_bytes) {
+        return AVERROR(EIO);
+    }
+
     int rows = sws_scale(s->sws, (const uint8_t * const *)f->data, f->linesize,
-        0, f->height, dst_planes, dst_linesize);
+        0, f->height, s->converted->data, s->converted->linesize);
     if (rows < 0) return rows;
     if (rows != s->dst_height) return AVERROR(EIO);
+    if (eb_input_interrupted(&s->input)) return AVERROR_EXIT;
+
+    size_t src_stride = (size_t)s->converted->linesize[0];
+    for (int row = 0; row < s->dst_height; row++) {
+        memcpy(rgba_out + (size_t)row * row_bytes,
+            s->converted->data[0] + (size_t)row * src_stride,
+            row_bytes);
+    }
     return (int)needed;
 }
 

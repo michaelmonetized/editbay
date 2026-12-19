@@ -388,7 +388,8 @@ next_frame:
         return count * 4 * reader->channels;
     }
     int width = reader->codec->width, height = reader->codec->height;
-    if (frame->width != width || frame->height != height) return AVERROR(EINVAL);
+    if (width <= 0 || height <= 0 || width > 8192 || height > 8192 ||
+        !frame->data[0] || frame->width != width || frame->height != height) return AVERROR(EINVAL);
     if ((ret = capture_profile(reader)) < 0) return ret;
     EBHdr hdr;
     if ((ret = eb_hdr_read(frame, reader->input.format->streams[reader->stream]->codecpar, &hdr)) < 0) return ret;
@@ -440,34 +441,48 @@ next_frame:
     ret = sws_setColorspaceDetails(reader->scale, coefficients, details->color_range == AVCOL_RANGE_JPEG,
         coefficients, 1, 0, 1<<16, 1<<16);
     if (ret < 0) return ret;
+    size_t src_row_bytes = (size_t)width * (output_format == AV_PIX_FMT_RGBA64LE ? 8u : 4u);
+    if (reader->converted && (!reader->converted->data[0] ||
+            reader->converted->format != output_format ||
+            reader->converted->width != width ||
+            reader->converted->height != height)) {
+        av_frame_free(&reader->converted);
+    }
     if (!reader->converted) {
         reader->converted = av_frame_alloc();
         if (!reader->converted) return AVERROR(ENOMEM);
         reader->converted->format = output_format;
         reader->converted->width = width; reader->converted->height = height;
-    }
-    if (!reader->converted->data[0]) {
         ret = av_frame_get_buffer(reader->converted, 64);
-        if (ret < 0) return ret;
+        if (ret < 0) {
+            av_frame_free(&reader->converted);
+            return ret;
+        }
+    }
+    if (!reader->converted->data[0] || reader->converted->linesize[0] < 0 ||
+        (size_t)reader->converted->linesize[0] < src_row_bytes) {
+        return AVERROR(EIO);
     }
     ret = sws_scale(reader->scale, (const uint8_t * const *)frame->data, frame->linesize, 0, height,
         reader->converted->data, reader->converted->linesize);
     if (ret < 0) return ret;
     if (ret != height) return AVERROR(EIO);
     if (interrupted(&reader->input)) return AVERROR_EXIT;
+    size_t dst_row_bytes = (size_t)width * (size_t)bytes;
+    size_t src_stride = (size_t)reader->converted->linesize[0];
     for (int row = 0; row < height; row++) {
         if (reader->output_encoding == 2) {
             for (int x = 0; x < width * 4; x++) {
-                const uint8_t *sample = reader->converted->data[0] + (size_t)row * reader->converted->linesize[0] + x * 2;
+                const uint8_t *sample = reader->converted->data[0] + (size_t)row * src_stride + (size_t)x * 2u;
                 float value = (float)((unsigned int)sample[0] | ((unsigned int)sample[1] << 8)) / 65535.0f;
                 uint32_t bits;
                 memcpy(&bits, &value, 4);
-                uint8_t *target = output + (size_t)row * width * 16 + x * 4;
+                uint8_t *target = output + (size_t)row * dst_row_bytes + (size_t)x * 4u;
                 for (int byte = 0; byte < 4; byte++) target[byte] = (uint8_t)(bits >> (byte * 8));
             }
         } else {
-            memcpy(output + (size_t)row * width * bytes,
-                reader->converted->data[0] + (size_t)row * reader->converted->linesize[0], (size_t)width * bytes);
+            memcpy(output + (size_t)row * dst_row_bytes,
+                reader->converted->data[0] + (size_t)row * src_stride, dst_row_bytes);
         }
     }
     return width * height * bytes;
