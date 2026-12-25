@@ -230,9 +230,7 @@ impl Session {
                 );
             }
             writer.sound(self.samples, sound.sound().samples())?;
-            for sample in sound.sound().samples() {
-                self.expected_pcm.update(sample.to_le_bytes());
-            }
+            update_f32_le(&mut self.expected_pcm, sound.sound().samples());
             self.samples += u64::from(count);
         }
         self.pictures += 1;
@@ -531,9 +529,7 @@ impl Session {
                 }
             }
             self.samples += frames;
-            for sample in valid_samples {
-                self.decoded.update(sample.to_le_bytes());
-            }
+            update_f32_le(&mut self.decoded, valid_samples);
         } else {
             if self.samples - self.decoded_padding != self.total_samples
                 || (!self.request.format.lossy_sound()
@@ -634,4 +630,35 @@ fn rgba(premultiplied: &[f32], format: DeliveryFormat) -> Result<(Vec<u8>, u64)>
         }
     }
     Ok((output, clipped))
+}
+
+fn update_f32_le(digest: &mut Sha256, samples: &[f32]) {
+    let mut buffer = [0u8; 4096];
+    for chunk in samples.chunks(buffer.len() / 4) {
+        let byte_len = chunk.len() * 4;
+        for (slot, sample) in buffer[..byte_len].chunks_exact_mut(4).zip(chunk) {
+            slot.copy_from_slice(&sample.to_le_bytes());
+        }
+        digest.update(&buffer[..byte_len]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::update_f32_le;
+    use sha2::{Digest, Sha256};
+
+    #[test]
+    fn update_f32_le_matches_per_sample_hash() {
+        for len in [0usize, 1, 3, 1024, 1025, 4099] {
+            let samples: Vec<f32> = (0..len).map(|i| ((i as f32) * 0.001_234_5).sin()).collect();
+            let mut per_sample = Sha256::new();
+            for sample in &samples {
+                per_sample.update(sample.to_le_bytes());
+            }
+            let mut batched = Sha256::new();
+            update_f32_le(&mut batched, &samples);
+            assert_eq!(batched.finalize(), per_sample.finalize(), "len={len}");
+        }
+    }
 }
