@@ -390,7 +390,7 @@ impl NativePcmCache {
             if self.cancel.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            let block = decoder.reader.next_block()?.ok_or_else(|| {
+            let block = decoder.reader.next_block_borrowed()?.ok_or_else(|| {
                 Error::Invalid("native PCM ended before its captured presentation end".into())
             })?;
             let first_sample = block
@@ -405,8 +405,9 @@ impl NativePcmCache {
             decoder.cursor = first_sample
                 .checked_add(count as i64)
                 .ok_or_else(|| Error::Invalid("canonical PCM clock overflow".into()))?;
-            self.stats.store_bytes += store.append(
-                &block,
+            self.stats.store_bytes += store.append_samples(
+                block.first_sample,
+                block.samples,
                 self.budget.store_bytes - self.stats.store_bytes,
                 &self.cancel,
             )?;
@@ -574,7 +575,11 @@ impl NativePcmCache {
             entries: self.entries.len(),
             sources: self.sources.len(),
             decoders: self.decoders.len(),
-            decoder_scratch_bytes: 0,
+            decoder_scratch_bytes: self
+                .decoders
+                .values()
+                .map(|decoder| decoder.reader.scratch_bytes())
+                .sum(),
             decoder_scratch_limit_bytes: self.budget.decoder_handles * 65536 * 64 * 4,
             stores: self.stores.len(),
             ..self.stats

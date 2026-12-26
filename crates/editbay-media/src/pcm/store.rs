@@ -48,22 +48,32 @@ impl Store {
     /// Append only previously unprepared samples from sequential native decode.
     /// `block` retains original float bits; `remaining` is the provider's available
     /// disk allowance and `cancel` interrupts bounded writes. Returns added bytes.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn append(
         &mut self,
         block: &AudioBlock,
         remaining: u64,
         cancel: &Cancellation,
     ) -> Result<u64> {
-        let first = block
-            .first_sample
+        self.append_samples(block.first_sample, &block.samples, remaining, cancel)
+    }
+
+    pub fn append_samples(
+        &mut self,
+        first_sample: Option<i64>,
+        block_samples: &[f32],
+        remaining: u64,
+        cancel: &Cancellation,
+    ) -> Result<u64> {
+        let first = first_sample
             .ok_or_else(|| Error::Invalid("canonical PCM has no sample clock".into()))?;
-        if !block.samples.len().is_multiple_of(self.channels) {
+        if !block_samples.len().is_multiple_of(self.channels) {
             return Err(Error::Invalid(
                 "canonical PCM block is not channel aligned".into(),
             ));
         }
         let end = first
-            .checked_add((block.samples.len() / self.channels) as i64)
+            .checked_add((block_samples.len() / self.channels) as i64)
             .ok_or_else(|| Error::Invalid("canonical PCM block end overflow".into()))?;
         if first > self.end {
             return Err(Error::Invalid(
@@ -76,7 +86,7 @@ impl Store {
         let from = usize::try_from(i128::from(self.end) - i128::from(first))
             .map_err(|e| Error::Invalid(e.to_string()))?
             * self.channels;
-        let samples = &block.samples[from..];
+        let samples = &block_samples[from..];
         let bytes = std::mem::size_of_val(samples) as u64;
         if bytes > remaining {
             return Err(Error::Invalid(

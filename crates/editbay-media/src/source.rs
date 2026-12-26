@@ -515,7 +515,7 @@ impl SourceFile {
                     let mut start = None;
                     let mut end = None;
                     let mut count = 0u64;
-                    while let Some(block) = reader.next_block()? {
+                    while let Some(block) = reader.next_block_borrowed()? {
                         let first = block.first_sample.ok_or_else(|| {
                             Error::Invalid("audio has no presentation timestamp".into())
                         })?;
@@ -800,6 +800,12 @@ pub struct AudioBlock {
     pub samples: Vec<f32>,
 }
 
+pub(crate) struct BorrowedAudioBlock<'a> {
+    pub source_tick: Option<i64>,
+    pub first_sample: Option<i64>,
+    pub samples: &'a [f32],
+}
+
 pub struct NativeAudioReader {
     inner: ffi::Reader,
     pub info: MediaInfo,
@@ -807,6 +813,7 @@ pub struct NativeAudioReader {
     next_sample: Option<i64>,
     presentation_start: Option<i64>,
     presentation_end: Option<i64>,
+    scratch: Vec<f32>,
 }
 
 impl NativeAudioReader {
@@ -851,17 +858,23 @@ impl NativeAudioReader {
             next_sample: None,
             presentation_start,
             presentation_end,
+            scratch: Vec::new(),
         })
     }
 
-    /// Decode one bounded source sound block.
-    /// Takes no arguments. Returns finite float samples with sample-clock timing;
-    /// packet timestamp quantization is normalized only within half a source tick.
-    /// Declared container presentation bounds remove codec preroll and padding.
-    pub fn next_block(&mut self) -> Result<Option<AudioBlock>> {
+    pub(crate) fn scratch_bytes(&self) -> usize {
+        self.scratch.capacity() * std::mem::size_of::<f32>()
+    }
+
+    /// Decode one bounded source sound block into the reader's reusable scratch buffer.
+    /// Avoids allocating per-block output storage for callers that consume samples in place.
+    pub(crate) fn next_block_borrowed(&mut self) -> Result<Option<BorrowedAudioBlock<'_>>> {
+        let capacity = self.info.channels as usize * 65_536;
+        if self.scratch.len() != capacity {
+            self.scratch = vec![0.; capacity];
+        }
         loop {
-            let mut samples = vec![0.; self.info.channels as usize * 65_536];
-            let (bytes, frame) = self.inner.next_audio(&mut samples)?;
+            let (bytes, frame) = self.inner.next_audio(&mut self.scratch)?;
             if bytes == 0 {
                 return Ok(None);
             }
@@ -869,8 +882,8 @@ impl NativeAudioReader {
             if !bytes.is_multiple_of(stride) {
                 return Err(Error::Invalid("unaligned native sound block".into()));
             }
-            samples.truncate(bytes / 4);
-            if samples.iter().any(|v| !v.is_finite()) {
+            let sample_len = bytes / 4;
+            if self.scratch[..sample_len].iter().any(|v| !v.is_finite()) {
                 return Err(Error::Invalid("nonfinite source sound samples".into()));
             }
             let raw = known(frame.sample_start);
@@ -888,7 +901,7 @@ impl NativeAudioReader {
                 .map(|first| add_tick(first, (bytes / stride) as u64))
                 .transpose()?;
             let mut first_sample = first_sample;
-            if let Some(first) = first_sample {
+            let range = if let Some(first) = first_sample {
                 let end = self.next_sample.unwrap();
                 let keep_start = self
                     .presentation_start
@@ -903,16 +916,29 @@ impl NativeAudioReader {
                 let length = usize::try_from(i128::from(keep_end) - i128::from(keep_start))
                     .map_err(|_| Error::Invalid("audio presentation length overflow".into()))?
                     * self.info.channels as usize;
-                samples.copy_within(lead..lead + length, 0);
-                samples.truncate(length);
                 first_sample = Some(keep_start);
-            }
-            return Ok(Some(AudioBlock {
+                lead..lead + length
+            } else {
+                0..sample_len
+            };
+            return Ok(Some(BorrowedAudioBlock {
                 source_tick: known(frame.pts),
                 first_sample,
-                samples,
+                samples: &self.scratch[range],
             }));
         }
+    }
+
+    /// Decode one bounded source sound block.
+    /// Takes no arguments. Returns finite float samples with sample-clock timing;
+    /// packet timestamp quantization is normalized only within half a source tick.
+    /// Declared container presentation bounds remove codec preroll and padding.
+    pub fn next_block(&mut self) -> Result<Option<AudioBlock>> {
+        Ok(self.next_block_borrowed()?.map(|block| AudioBlock {
+            source_tick: block.source_tick,
+            first_sample: block.first_sample,
+            samples: block.samples.to_vec(),
+        }))
     }
 
     /// Reset sound decoding at a source timestamp.

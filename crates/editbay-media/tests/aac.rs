@@ -31,6 +31,7 @@ fn aac_priming_and_packet_timestamps_do_not_introduce_a_false_sound_gap() {
     let mut end = 0;
     while let Some(block) = reader.next_block().unwrap() {
         assert_eq!(block.first_sample, Some(end));
+        assert_eq!(block.samples.capacity(), block.samples.len());
         end += block.samples.len() as i64;
     }
     let imported = source
