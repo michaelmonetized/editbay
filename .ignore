@@ -1,0 +1,6 @@
+# Exclude archived qualification evidence (4,831 files / 111 MiB, 91% of repo)
+# from default ripgrep / fd / agent workspace searches.
+# Git does not read .ignore, so tracked evidence files remain unaffected, and
+# explicit searches (e.g. `rg <pattern> docs/evidence` or `rg --no-ignore`)
+# still work as usual.
+/docs/evidence/
