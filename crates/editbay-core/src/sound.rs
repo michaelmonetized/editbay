@@ -778,37 +778,184 @@ fn contains(range: FrameRange, position: SourcePosition, before: bool) -> Result
 fn hash(value: &impl Serialize) -> Result<String> {
     Ok(format!("{:x}", Sha256::digest(serde_json::to_vec(value)?)))
 }
-/// Hash one complete block after temporal evaluation.
-/// `fingerprint`, interval and sources supply fixed-width semantic bytes.
-/// Returns one content digest without per-sample hashing or JSON encoding.
-fn block_hash(fingerprint: &str, first: u64, frames: u32, sources: &[SoundSourcePlan]) -> String {
-    let mut bytes = Vec::with_capacity(sources.len() * (frames as usize * 34 + 256));
-    bytes.extend_from_slice(b"editbay-sound-block-2");
-    bytes.extend_from_slice(fingerprint.as_bytes());
-    bytes.extend_from_slice(&first.to_le_bytes());
-    bytes.extend_from_slice(&frames.to_le_bytes());
-    bytes.extend_from_slice(&(sources.len() as u64).to_le_bytes());
-    for source in sources {
-        bytes.extend_from_slice(source.source.as_bytes());
-        bytes.extend_from_slice(&source.stream.to_le_bytes());
-        bytes.extend_from_slice(source.asset.as_bytes());
-        bytes.extend_from_slice(&source.bytes.to_le_bytes());
-        bytes.extend_from_slice(source.asset_sha256.as_bytes());
-        bytes.extend_from_slice(source.stream_sha256.as_bytes());
-        bytes.extend_from_slice(&source.sample_rate.to_le_bytes());
-        for sample in &source.samples {
-            bytes.push(u8::from(sample.is_some()));
-            if let Some(sample) = sample {
-                bytes.extend_from_slice(&sample.center.numerator.to_le_bytes());
-                bytes.extend_from_slice(&sample.center.denominator.to_le_bytes());
-                bytes.extend_from_slice(&sample.gain.to_bits().to_le_bytes());
-                bytes.push(u8::from(sample.reverse));
-                bytes.extend_from_slice(&sample.step.to_bits().to_le_bytes());
+struct BlockHasher {
+    digest: Sha256,
+    buffer: [u8; 4096],
+    len: usize,
+}
+
+impl BlockHasher {
+    fn new() -> Self {
+        Self {
+            digest: Sha256::new(),
+            buffer: [0u8; 4096],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self) {
+        if self.len > 0 {
+            self.digest.update(&self.buffer[..self.len]);
+            self.len = 0;
+        }
+    }
+
+    #[inline]
+    fn push_slice(&mut self, data: &[u8]) {
+        if self.len + data.len() <= self.buffer.len() {
+            self.buffer[self.len..self.len + data.len()].copy_from_slice(data);
+            self.len += data.len();
+        } else {
+            self.flush();
+            if data.len() >= self.buffer.len() {
+                self.digest.update(data);
+            } else {
+                self.buffer[..data.len()].copy_from_slice(data);
+                self.len = data.len();
             }
         }
     }
-    format!("{:x}", Sha256::digest(bytes))
+
+    #[inline]
+    fn push_sample(&mut self, sample: Option<SoundSample>) {
+        if let Some(sample) = sample {
+            if self.len + 34 > self.buffer.len() {
+                self.flush();
+            }
+            let slot = &mut self.buffer[self.len..self.len + 34];
+            slot[0] = 1;
+            slot[1..9].copy_from_slice(&sample.center.numerator.to_le_bytes());
+            slot[9..17].copy_from_slice(&sample.center.denominator.to_le_bytes());
+            slot[17..25].copy_from_slice(&sample.gain.to_bits().to_le_bytes());
+            slot[25] = u8::from(sample.reverse);
+            slot[26..34].copy_from_slice(&sample.step.to_bits().to_le_bytes());
+            self.len += 34;
+        } else {
+            if self.len == self.buffer.len() {
+                self.flush();
+            }
+            self.buffer[self.len] = 0;
+            self.len += 1;
+        }
+    }
+
+    fn finish(mut self) -> String {
+        self.flush();
+        format!("{:x}", self.digest.finalize())
+    }
+}
+
+/// Hash one complete block after temporal evaluation.
+/// `fingerprint`, interval and sources supply fixed-width semantic bytes.
+/// Returns one content digest without heap allocation or JSON encoding.
+fn block_hash(fingerprint: &str, first: u64, frames: u32, sources: &[SoundSourcePlan]) -> String {
+    let mut hasher = BlockHasher::new();
+    hasher.push_slice(b"editbay-sound-block-2");
+    hasher.push_slice(fingerprint.as_bytes());
+    hasher.push_slice(&first.to_le_bytes());
+    hasher.push_slice(&frames.to_le_bytes());
+    hasher.push_slice(&(sources.len() as u64).to_le_bytes());
+    for source in sources {
+        hasher.push_slice(source.source.as_bytes());
+        hasher.push_slice(&source.stream.to_le_bytes());
+        hasher.push_slice(source.asset.as_bytes());
+        hasher.push_slice(&source.bytes.to_le_bytes());
+        hasher.push_slice(source.asset_sha256.as_bytes());
+        hasher.push_slice(source.stream_sha256.as_bytes());
+        hasher.push_slice(&source.sample_rate.to_le_bytes());
+        for &sample in &source.samples {
+            hasher.push_sample(sample);
+        }
+    }
+    hasher.finish()
 }
 fn invalid(message: &str) -> Error {
     Error::Invalid(message.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn reference_block_hash(
+        fingerprint: &str,
+        first: u64,
+        frames: u32,
+        sources: &[SoundSourcePlan],
+    ) -> String {
+        let mut bytes = Vec::with_capacity(sources.len() * (frames as usize * 34 + 256));
+        bytes.extend_from_slice(b"editbay-sound-block-2");
+        bytes.extend_from_slice(fingerprint.as_bytes());
+        bytes.extend_from_slice(&first.to_le_bytes());
+        bytes.extend_from_slice(&frames.to_le_bytes());
+        bytes.extend_from_slice(&(sources.len() as u64).to_le_bytes());
+        for source in sources {
+            bytes.extend_from_slice(source.source.as_bytes());
+            bytes.extend_from_slice(&source.stream.to_le_bytes());
+            bytes.extend_from_slice(source.asset.as_bytes());
+            bytes.extend_from_slice(&source.bytes.to_le_bytes());
+            bytes.extend_from_slice(source.asset_sha256.as_bytes());
+            bytes.extend_from_slice(source.stream_sha256.as_bytes());
+            bytes.extend_from_slice(&source.sample_rate.to_le_bytes());
+            for sample in &source.samples {
+                bytes.push(u8::from(sample.is_some()));
+                if let Some(sample) = sample {
+                    bytes.extend_from_slice(&sample.center.numerator.to_le_bytes());
+                    bytes.extend_from_slice(&sample.center.denominator.to_le_bytes());
+                    bytes.extend_from_slice(&sample.gain.to_bits().to_le_bytes());
+                    bytes.push(u8::from(sample.reverse));
+                    bytes.extend_from_slice(&sample.step.to_bits().to_le_bytes());
+                }
+            }
+        }
+        format!("{:x}", Sha256::digest(bytes))
+    }
+
+    #[test]
+    fn streaming_block_hash_matches_reference_across_buffer_boundaries() {
+        let make_sample = |i: i64| SoundSample {
+            center: SourcePosition::new(i * 3 + 1, 4).unwrap(),
+            gain: 0.75 + (i as f64) * 1e-4,
+            reverse: i % 2 == 1,
+            step: 1.0 + (i as f64) * 1e-6,
+        };
+        for frames in [0u32, 1, 119, 120, 121, 512, 4096] {
+            let sources = vec![
+                SoundSourcePlan {
+                    source: Uuid::from_u128(1),
+                    stream: 0,
+                    asset: Uuid::from_u128(2),
+                    bytes: 123_456,
+                    asset_sha256: "a".repeat(64),
+                    stream_sha256: "b".repeat(64),
+                    sample_rate: 48_000,
+                    samples: (0..frames)
+                        .map(|i| (i % 5 != 0).then(|| make_sample(i64::from(i))))
+                        .collect(),
+                },
+                SoundSourcePlan {
+                    source: Uuid::from_u128(3),
+                    stream: 1,
+                    asset: Uuid::from_u128(4),
+                    bytes: 654_321,
+                    asset_sha256: "c".repeat(64),
+                    stream_sha256: "d".repeat(64),
+                    sample_rate: 44_100,
+                    samples: (0..frames)
+                        .map(|i| Some(make_sample(i64::from(i))))
+                        .collect(),
+                },
+            ];
+            assert_eq!(
+                block_hash("fp-test-digest", 4096, frames, &sources),
+                reference_block_hash("fp-test-digest", 4096, frames, &sources),
+                "frames={frames}"
+            );
+        }
+        assert_eq!(
+            block_hash(&"x".repeat(5000), 0, 0, &[]),
+            reference_block_hash(&"x".repeat(5000), 0, 0, &[])
+        );
+    }
 }
