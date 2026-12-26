@@ -5,6 +5,11 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 description = "Native EditBay project and recovery commands"
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
 
 [[bin]]
 name = "editbay"
