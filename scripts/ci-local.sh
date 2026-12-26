@@ -248,11 +248,15 @@ trap 'on_signal 129' HUP
 bootstrap_path
 
 command -v python3 >/dev/null 2>&1 || die "Required tool not found on PATH: python3"
+PYTHON3_BIN="$(command -v python3)"
+if [[ "$PYTHON3_BIN" == */mise/shims/* ]] && [[ -x /usr/bin/python3 ]]; then
+  PYTHON3_BIN="/usr/bin/python3"
+fi
 
 # Validate directory paths via Python (trailing-slash, newline, writability, and ancestor-symlink safe).
 validate_dir_py() {
   local mode="$1" raw="$2" label="$3"
-  python3 -I -B - "$mode" "$raw" "$label" <<'PY'
+  "$PYTHON3_BIN" -I -B - "$mode" "$raw" "$label" <<'PY'
 import os
 import stat
 import sys
@@ -337,7 +341,7 @@ PY
 
 # Validate core directories + recursion guard + optional caller TMPDIR in one Python invocation.
 validate_startup_paths_py() {
-  python3 -I -B - "$@" <<'PY'
+  "$PYTHON3_BIN" -I -B - "$@" <<'PY'
 import os
 import stat
 import sys
@@ -563,7 +567,7 @@ check_gitleaks_policy() {
   fi
 
   local git_state_file="$CI_WORK/in-git-repo.state"
-  python3 -I -B - "$REPO_DIR" "$PINNED_IGNORE" "$git_state_file" <<'PY'
+  "$PYTHON3_BIN" -I -B - "$REPO_DIR" "$PINNED_IGNORE" "$git_state_file" <<'PY'
 import hashlib
 import os
 import shutil
@@ -878,7 +882,7 @@ copy_for_scan_batch() {
   local mode="$1"
   local tracked_list="$2"
   local untracked_list="$3"
-  python3 -I -B - "$mode" "$REPO_DIR" "$CI_WORK/wt-scan" "$tracked_list" "$untracked_list" <<'PY'
+  "$PYTHON3_BIN" -I -B - "$mode" "$REPO_DIR" "$CI_WORK/wt-scan" "$tracked_list" "$untracked_list" <<'PY'
 import os
 import shutil
 import stat
