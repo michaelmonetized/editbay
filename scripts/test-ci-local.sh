@@ -61,7 +61,19 @@ resolve_bin() {
   local name="$1"
   local found=""
   if found="$(command -v "$name" 2>/dev/null)"; then
-    readlink -f -- "$found"
+    local real
+    real="$(readlink -f -- "$found")"
+    # Avoid mise shims (they fail under isolated fixture HOME with untrusted config errors).
+    if [[ "$found" == */mise/shims/* || "$(basename -- "$real")" == "mise" ]]; then
+      if [[ -x "/usr/bin/$name" ]]; then
+        readlink -f -- "/usr/bin/$name"
+        return 0
+      elif [[ -x "/bin/$name" ]]; then
+        readlink -f -- "/bin/$name"
+        return 0
+      fi
+    fi
+    printf '%s\n' "$real"
     return 0
   fi
   if [[ -n "${HOME:-}" && -x "$HOME/.local/bin/$name" ]]; then
@@ -284,6 +296,15 @@ assert_match() {
   fi
 }
 
+# Pre-build immutable shared stub-bin directories once so individual fixture
+# groups don't repeatedly resolve and symlink ~35 binaries each.
+SHARED_BIN_1_1="$TEST_ROOT/_shared_bin_1_1"
+SHARED_BIN_0_1="$TEST_ROOT/_shared_bin_0_1"
+SHARED_BIN_1_0="$TEST_ROOT/_shared_bin_1_0"
+make_stub_bin "$SHARED_BIN_1_1" 1 1 ""
+make_stub_bin "$SHARED_BIN_0_1" 0 1 ""
+make_stub_bin "$SHARED_BIN_1_0" 1 0 ""
+
 make_fixture_case() {
   local name="$1"
   local inc_gl="${2:-1}"
@@ -293,16 +314,28 @@ make_fixture_case() {
   FX_DIR="$TEST_ROOT/$name"
   FX_HOME="$FX_DIR/home"
   FX_TMP="$FX_HOME/tmp"
-  FX_BIN="$FX_DIR/bin"
   FX_REPO="$FX_DIR/repo"
   mkdir -p -- "$FX_TMP"
-  make_stub_bin "$FX_BIN" "$inc_gl" "$inc_git" "$cargo_log"
+  if [[ -n "$cargo_log" ]]; then
+    FX_BIN="$FX_DIR/bin"
+    make_stub_bin "$FX_BIN" "$inc_gl" "$inc_git" "$cargo_log"
+  elif [[ "$inc_gl" == "1" && "$inc_git" == "1" ]]; then
+    FX_BIN="$SHARED_BIN_1_1"
+  elif [[ "$inc_gl" == "0" && "$inc_git" == "1" ]]; then
+    FX_BIN="$SHARED_BIN_0_1"
+  elif [[ "$inc_gl" == "1" && "$inc_git" == "0" ]]; then
+    FX_BIN="$SHARED_BIN_1_0"
+  else
+    FX_BIN="$FX_DIR/bin"
+    make_stub_bin "$FX_BIN" "$inc_gl" "$inc_git" ""
+  fi
   populate_stub_repo "$FX_REPO"
   if [[ "$do_git" == "1" ]]; then
     init_git_fixture "$FX_REPO"
   fi
 }
 
+group_1() {
 # 1. CLI flags, strict 0|1 & pos-int validation (incl. RAYON/TOKIO), and all 7 strict/skip combos
 make_fixture_case "cli-env" 1 1 1
 
@@ -364,7 +397,9 @@ run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "FLEET_CI_REQUIRE_GITLEA
 assert_rc 1 "FLEET_CI_REQUIRE_GITLEAKS=1 + FLEET_CI_SKIP_GITLEAKS=1 refused"
 assert_match "Refusing --skip-gitleaks" "conflict msg 7"
 pass "CLI options, strict 0|1 & pos-int validation (incl. RAYON/TOKIO), and all 7 strict/skip conflict combos"
+}
 
+group_2() {
 # 2. Missing gitleaks fail-closed, non-strict skip, and pinned policy tampering (working-tree, staged, OID, history, symlinks)
 make_fixture_case "policy-tamper" 0 1 1
 
@@ -480,7 +515,9 @@ run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
 assert_rc 1 "unborn git repo missing staged .gitleaksignore fails closed at Stage 0"
 assert_match "Expected single stage-0 \\.gitleaksignore in git index" "unborn index pin msg"
 pass "missing gitleaks, non-strict skip, and full pinned policy / SHA-256 / index-OID / history-OID / ancestor-symlink tamper checks"
+}
 
+group_3() {
 # 3. Missing git with .git present fails closed; non-git dir nested in parent git stays non-git
 make_fixture_case "no-git" 1 0 1
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
@@ -498,7 +535,9 @@ run_ci "$FX_HOME" "$FX_BIN" "$NESTED_REPO" "TMPDIR=$FX_TMP" --
 assert_rc 0 "nested non-git dir inside parent git stays in non-git mode"
 assert_match "non-git file\\(s\\) with gitleaks dir" "non-git scan executed"
 pass "missing-git fail-closed and nested non-git isolation (no parent .git climb)"
+}
 
+group_4() {
 # 4. Clippy deny-warnings, --frozen / FLEET_CI_CARGO_OFFLINE=1, and run_heavy_link_cmd CARGO_BUILD_JOBS behavior
 CARGO_LOG="$TEST_ROOT/cargo-args.log"
 make_fixture_case "cargo-flags" 1 1 1 "$CARGO_LOG"
@@ -537,7 +576,9 @@ run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "FLEET_CI_CARGO_OFFLINE=
 assert_rc 0 "FLEET_CI_CARGO_OFFLINE=1 passes"
 grep -Fq "build --frozen" "$CARGO_LOG" || fail "FLEET_CI_CARGO_OFFLINE=1 did not pass --frozen"
 pass "clippy deny-warnings, --frozen / FLEET_CI_CARGO_OFFLINE=1, and run_heavy_link_cmd CARGO_BUILD_JOBS behavior"
+}
 
+group_5() {
 # 5. Non-vacuous dynamic env scrubbing (GIT_*, GITLEAKS_*, PYTHON*, EDITBAY_*, BASH_ENV, ENV)
 make_fixture_case "env-scrub" 1 1 1
 cat > "$FX_REPO/scripts/test-ci-local.sh" <<'EOF'
@@ -614,7 +655,9 @@ run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" \
 rm -f -- "$FX_REPO/src/untracked_secret.rs"
 assert_rc 1 "dirty repo with clean GIT_DIR decoy and allow-all GITLEAKS_CONFIG still fails"
 pass "non-vacuous dynamic env scrubbing (GIT_*, GITLEAKS_*, PYTHON*, EDITBAY_*, BASH_ENV, ENV)"
+}
 
+group_6() {
 # 6. TMPDIR (strictly under $CANON_HOME), HOME/.cache, .git, and scripts/ symlink/path hardening
 make_fixture_case "path-hardening" 1 1 1
 
@@ -690,8 +733,10 @@ mv "$FX_DIR/real-scripts" "$FX_REPO/scripts"
 assert_rc 1 "symlinked scripts/ directory rejected"
 assert_match "scripts directory missing or symlink" "symlink scripts msg"
 pass "TMPDIR, HOME/.cache, .git, and scripts/ symlink/path hardening"
+}
 
-# 7. R2 git gitleaks scans (clean, staged, unstaged allow-bypass, deletion, src/target & src/artifacts, HEAD~1 under clean HEAD)
+group_7() {
+# 7. R2 git gitleaks scans (staged, HEAD~1 under clean HEAD, unstaged allow-bypass, deletion, src/target+src/artifacts)
 make_fixture_case "gitleaks-git" 1 1 1
 
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
@@ -739,7 +784,9 @@ run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
 assert_rc 1 "historical HEAD~1 secret caught even when HEAD is clean"
 assert_match "Scanning HEAD commit history" "HEAD history scan ran"
 pass "R2 git gitleaks scans (staged, HEAD~1 under clean HEAD, unstaged allow-bypass, deletion, src/target+src/artifacts)"
+}
 
+group_8() {
 # 8. Non-git gitleaks scans (clean with pinned evidence, src/target secret, copied==0 fail-closed)
 make_fixture_case "gitleaks-nongit" 1 1 0
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
@@ -765,7 +812,9 @@ chmod 0755 "$FX_REPO/scripts/test-ci-local.sh"
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
 assert_rc 1 "non-git mode fails closed when repo files are stripped before post-build check"
 pass "non-git gitleaks scans (clean pinned evidence, src/target secret, stripped-tree fail-closed)"
+}
 
+group_9() {
 # 9. O_NOFOLLOW symlink escape, broken symlink, symlinked ancestor dir, and FIFO rejection (git & non-git)
 EXT_DIR="$TEST_ROOT/external-escape"
 mkdir -p -- "$EXT_DIR"
@@ -827,12 +876,69 @@ rm -f -- "$FX_REPO/src/pipe.fifo"
 assert_rc 1 "non-git mode rejects FIFO non-regular file"
 assert_match "refusing non-regular file" "nongit FIFO msg"
 pass "O_NOFOLLOW symlink escape, broken symlink, symlinked ancestor dir, and FIFO rejection (git & non-git)"
+}
 
+group_10() {
 # 10. Same-repo recursion guard (_EDITBAY_CI_ACTIVE_REPO)
 make_fixture_case "recursion-guard" 1 1 1
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "_EDITBAY_CI_ACTIVE_REPO=$FX_REPO" --
 assert_rc 1 "same-repo recursion guard fails closed"
 assert_match "Refusing nested recursive invocation" "recursion guard msg"
 pass "same-repo recursion guard"
+}
+
+# Run all 10 independent fixture groups in parallel (bounded for OOM-safety).
+MAX_JOBS="${EDITBAY_CI_TEST_JOBS:-}"
+if [[ -z "$MAX_JOBS" ]]; then
+  if command -v nproc >/dev/null 2>&1; then
+    MAX_JOBS="$(nproc)"
+  else
+    MAX_JOBS=4
+  fi
+  if (( MAX_JOBS > 8 )); then
+    MAX_JOBS=8
+  fi
+  if [[ -r /proc/meminfo ]]; then
+    _avail_mb="$(awk '$1 == "MemAvailable:" { printf "%d\n", int($2 / 1024); exit }' /proc/meminfo)"
+    if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && (( _avail_mb < 2560 && MAX_JOBS > 4 )); then
+      MAX_JOBS=4
+    fi
+  fi
+fi
+
+GROUP_LOGS="$TEST_ROOT/_group_logs"
+mkdir -p -- "$GROUP_LOGS"
+declare -A GROUP_PIDS=()
+# Launch heaviest groups first (LPT) to minimize tail latency, then report 1..10 in order.
+LAUNCH_ORDER=(7 9 2 6 4 8 5 1 3 10)
+running=0
+for g in "${LAUNCH_ORDER[@]}"; do
+  (
+    trap - EXIT INT TERM HUP
+    "group_${g}"
+  ) >"$GROUP_LOGS/${g}.out" 2>&1 &
+  GROUP_PIDS["$g"]="$!"
+  running=$((running + 1))
+  if (( running >= MAX_JOBS )); then
+    wait -n 2>/dev/null || wait "${GROUP_PIDS[${LAUNCH_ORDER[0]}]}" || true
+    running=$((running - 1))
+  fi
+done
+
+FAILED=0
+PASS_COUNT=0
+for g in 1 2 3 4 5 6 7 8 9 10; do
+  rc=0
+  wait "${GROUP_PIDS[$g]}" || rc=$?
+  cat -- "$GROUP_LOGS/${g}.out"
+  if (( rc != 0 )); then
+    FAILED=1
+  else
+    PASS_COUNT=$((PASS_COUNT + 1))
+  fi
+done
+if (( FAILED != 0 )); then
+  exit 1
+fi
 
 printf '\nALL %d EDITBAY CI-LOCAL REGRESSION GROUPS PASSED\n' "$PASS_COUNT"

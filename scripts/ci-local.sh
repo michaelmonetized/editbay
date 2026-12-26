@@ -335,23 +335,117 @@ else:
 PY
 }
 
-CANON_HOME="$(validate_dir_py absdir "${HOME:-}" "HOME")"
+# Validate core directories + recursion guard + optional caller TMPDIR in one Python invocation.
+validate_startup_paths_py() {
+  python3 -I -B - "$@" <<'PY'
+import os
+import stat
+import sys
+
+raw_home, raw_script_parent, raw_fleet_repo, raw_active_repo, raw_tmpdir = sys.argv[1:6]
+
+
+def die(msg):
+    sys.stderr.write(f"ERROR [ci-local]: {msg}\n")
+    sys.exit(1)
+
+
+def check_dir(mode, raw, label):
+    if not raw:
+        die(f"{label} is empty")
+    if "\n" in raw or "\r" in raw:
+        die(f"refusing newline in {label}")
+    trimmed = raw.rstrip("/") or "/"
+    if trimmed == "/":
+        die(f"refusing root directory as {label}")
+
+    if mode == "tmpdir":
+        if not os.path.isabs(trimmed):
+            die(f"{label} must be an absolute path: {raw}")
+        parts = [p for p in trimmed.split("/") if p]
+        if ".." in parts:
+            die(f"refusing '..' component in {label}: {raw}")
+        cur = ""
+        st = None
+        for part in parts:
+            cur = f"{cur}/{part}"
+            try:
+                st = os.lstat(cur)
+            except OSError as exc:
+                die(f"{label} path inaccessible ({cur}): {exc}")
+            if stat.S_ISLNK(st.st_mode):
+                die(f"refusing symlinked {label} or symlink component: {raw} ({cur})")
+        if st is None or not stat.S_ISDIR(st.st_mode):
+            die(f"{label} is not a directory: {raw}")
+        canon = os.path.realpath(trimmed, strict=True)
+        norm = os.path.normpath(trimmed)
+        if "\n" in canon or "\r" in canon:
+            die(f"refusing newline in canonical {label}")
+        if canon != norm or canon == "/":
+            die(f"refusing {label} resolving through symlink or root: {raw} -> {canon}")
+        if not os.access(canon, os.R_OK | os.W_OK | os.X_OK):
+            die(f"{label} is not readable/writable/searchable: {raw}")
+        return canon
+
+    if mode == "absdir":
+        if not os.path.isabs(trimmed):
+            die(f"{label} must be an absolute path: {raw}")
+        if ".." in [p for p in trimmed.split("/") if p]:
+            die(f"refusing '..' component in {label}: {raw}")
+    try:
+        st = os.lstat(trimmed)
+    except OSError as exc:
+        die(f"{label} does not exist: {raw} ({exc})")
+    if stat.S_ISLNK(st.st_mode):
+        die(f"refusing symlink {label}: {raw}")
+    if not stat.S_ISDIR(st.st_mode):
+        die(f"{label} is not a directory: {raw}")
+    canon = os.path.realpath(trimmed, strict=True)
+    if "\n" in canon or "\r" in canon or canon == "/":
+        die(f"refusing invalid canonical {label}")
+    return canon
+
+
+canon_home = check_dir("absdir", raw_home, "HOME")
+script_dir = check_dir("dir", raw_script_parent, "script directory")
+script_repo_dir = check_dir("dir", f"{script_dir}/..", "script repository directory")
+repo_dir = check_dir("dir", raw_fleet_repo, "FLEET_CI_REPO_DIR") if raw_fleet_repo else script_repo_dir
+
+if raw_active_repo and raw_active_repo == repo_dir:
+    die(f"Refusing nested recursive invocation on {repo_dir}")
+
+tmp_canon = ""
+if raw_tmpdir:
+    tmp_canon = check_dir("tmpdir", raw_tmpdir, "TMPDIR")
+    if tmp_canon == repo_dir or tmp_canon.startswith(repo_dir + "/"):
+        die(f"Refusing TMPDIR inside repository directory: {tmp_canon} (repo: {repo_dir})")
+
+sys.stdout.write(f"{canon_home}\n{script_dir}\n{script_repo_dir}\n{repo_dir}\n{tmp_canon or '-'}\n")
+PY
+}
 
 SCRIPT_SOURCE="${BASH_SOURCE[0]}"
 [[ -f "$SCRIPT_SOURCE" && ! -L "$SCRIPT_SOURCE" ]] || die "Refusing missing or symlinked script path: $SCRIPT_SOURCE"
 SCRIPT_PARENT="$(dirname -- "$SCRIPT_SOURCE")"
-SCRIPT_DIR="$(validate_dir_py dir "$SCRIPT_PARENT" "script directory")"
-SCRIPT_REPO_DIR="$(validate_dir_py dir "$SCRIPT_DIR/.." "script repository directory")"
 
-if [[ -n "${FLEET_CI_REPO_DIR:-}" ]]; then
-  REPO_DIR="$(validate_dir_py dir "$FLEET_CI_REPO_DIR" "FLEET_CI_REPO_DIR")"
-else
-  REPO_DIR="$SCRIPT_REPO_DIR"
+_startup_paths="$(validate_startup_paths_py \
+  "${HOME:-}" \
+  "$SCRIPT_PARENT" \
+  "${FLEET_CI_REPO_DIR:-}" \
+  "${_EDITBAY_CI_ACTIVE_REPO:-}" \
+  "${TMPDIR:-}")"
+{
+  IFS= read -r CANON_HOME
+  IFS= read -r SCRIPT_DIR
+  IFS= read -r SCRIPT_REPO_DIR
+  IFS= read -r REPO_DIR
+  IFS= read -r tmp_canon
+} <<< "$_startup_paths"
+unset _startup_paths
+if [[ "$tmp_canon" == "-" ]]; then
+  tmp_canon=""
 fi
 
-if [[ "${_EDITBAY_CI_ACTIVE_REPO:-}" == "$REPO_DIR" ]]; then
-  die "Refusing nested recursive invocation on $REPO_DIR"
-fi
 export _EDITBAY_CI_ACTIVE_REPO="$REPO_DIR"
 
 # Disk-backed TMPDIR strictly inside canonical $HOME (avoid RAM-backed /tmp tmpfs
@@ -359,11 +453,7 @@ export _EDITBAY_CI_ACTIVE_REPO="$REPO_DIR"
 # Fail closed on any invalid, symlinked, ancestor-symlinked, relative, '..', '/',
 # unwritable, or in-repo TMPDIR. Never delete caller's adopted TMPDIR.
 use_caller_tmp=0
-if [[ -n "${TMPDIR:-}" ]]; then
-  tmp_canon="$(validate_dir_py tmpdir "$TMPDIR" "TMPDIR")"
-  if [[ "$tmp_canon" == "$REPO_DIR" || "$tmp_canon" == "$REPO_DIR/"* ]]; then
-    die "Refusing TMPDIR inside repository directory: $tmp_canon (repo: $REPO_DIR)"
-  fi
+if [[ -n "$tmp_canon" ]]; then
   tmp_fs="$(LC_ALL=C stat -f -c '%T' -- "$tmp_canon" 2>/dev/null || true)"
   if [[ "$tmp_canon" == "$CANON_HOME/"* && -n "$tmp_fs" && "$tmp_fs" != "tmpfs" && "$tmp_fs" != "ramfs" ]]; then
     export TMPDIR="$tmp_canon"
@@ -472,35 +562,20 @@ check_gitleaks_policy() {
     die "Refusing forbidden .gitleaks.toml override file in repository root"
   fi
 
-  local bad_toml="$CI_WORK/bad-toml.nul"
-  find . \( -type d \( -name '.git' -o -path './target' -o -path './artifacts' \) -prune \) \
-    -o -name '.gitleaks.toml' -print0 > "$bad_toml"
-  if [[ -s "$bad_toml" ]]; then
-    printf 'ERROR [ci-local]: Refusing forbidden .gitleaks.toml override file(s):\n' >&2
-    tr '\0' '\n' < "$bad_toml" >&2
-    return 1
-  fi
-
-  local nested_ignore="$CI_WORK/nested-ignore.nul"
-  find . \( -type d \( -name '.git' -o -path './target' -o -path './artifacts' \) -prune \) \
-    -o \( -name '.gitleaksignore' ! -path './.gitleaksignore' \) -print0 > "$nested_ignore"
-  if [[ -s "$nested_ignore" ]]; then
-    printf 'ERROR [ci-local]: Refusing unexpected nested .gitleaksignore file(s):\n' >&2
-    tr '\0' '\n' < "$nested_ignore" >&2
-    return 1
-  fi
-
-  python3 -I -B - "$REPO_DIR" "$PINNED_IGNORE" <<'PY'
+  local git_state_file="$CI_WORK/in-git-repo.state"
+  python3 -I -B - "$REPO_DIR" "$PINNED_IGNORE" "$git_state_file" <<'PY'
 import hashlib
 import os
+import shutil
 import stat
+import subprocess
 import sys
 
 if not (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NONBLOCK")):
     sys.stderr.write("ERROR [ci-local]: os.O_NOFOLLOW/O_DIRECTORY/O_NONBLOCK are required for policy verification\n")
     sys.exit(1)
 
-repo_dir, pinned_out = sys.argv[1], sys.argv[2]
+repo_dir, pinned_out, git_state_out = sys.argv[1:4]
 repo_prefix = repo_dir + os.sep
 dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_CLOEXEC", 0)
 leaf_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_CLOEXEC", 0)
@@ -519,6 +594,46 @@ pinned_sha256 = {
     "docs/evidence/r2-temporal/camera.json": "f0e2ce4ed27219b917bb62dfa25962eb10412cc16d786c57a14b968bd6c9ea4c",
     "docs/evidence/r2-temporal/recording.json": "15b629e3aa51b595f4b177e8bf9cd21c5ddc11ebd338f145469e3b93cedf415c",
 }
+pinned_oids = {
+    "docs/evidence/r2-temporal/camera.json": "5800c5cae3d4a2b4ba1acfa43025b867459f01bf",
+    "docs/evidence/r2-temporal/recording.json": "bd53febb6cfd4fbcb8fc3744cead04df6ca9b868",
+}
+zero_oid = "0" * 40
+
+# Single-pass working-tree walk (replaces two separate `find .` walks over all files).
+bad_toml = []
+nested_ignore = []
+
+
+def scan_overrides(cur_path, is_root):
+    with os.scandir(cur_path) as it:
+        for entry in it:
+            name = entry.name
+            if name == ".gitleaks.toml":
+                bad_toml.append(entry.path)
+            elif name == ".gitleaksignore" and not is_root:
+                nested_ignore.append(entry.path)
+            try:
+                is_dir = entry.is_dir(follow_symlinks=False)
+            except OSError:
+                is_dir = False
+            if is_dir:
+                if name == ".git" or (is_root and name in ("target", "artifacts")):
+                    continue
+                scan_overrides(entry.path, False)
+
+
+scan_overrides(".", True)
+if bad_toml:
+    sys.stderr.write("ERROR [ci-local]: Refusing forbidden .gitleaks.toml override file(s):\n")
+    for p in bad_toml:
+        sys.stderr.write(f"{p}\n")
+    sys.exit(1)
+if nested_ignore:
+    sys.stderr.write("ERROR [ci-local]: Refusing unexpected nested .gitleaksignore file(s):\n")
+    for p in nested_ignore:
+        sys.stderr.write(f"{p}\n")
+    sys.exit(1)
 
 
 def read_regular_nofollow(root_fd, rel):
@@ -615,122 +730,142 @@ try:
 finally:
     if out_fd >= 0:
         os.close(out_fd)
-PY
 
-  detect_git_repo
-  if (( IN_GIT_REPO == 1 )); then
-    python3 -I -B - <<'PY'
-import subprocess
-import sys
+# Detect git repository and verify git index + HEAD history pins in the same Python process.
+in_git_repo = 0
+git_entry = os.path.join(repo_dir, ".git")
+try:
+    st_git = os.lstat(git_entry)
+    has_git_entry = True
+except FileNotFoundError:
+    st_git = None
+    has_git_entry = False
 
-expected_ignores = [
-    "docs/evidence/r2-temporal/camera.json:generic-api-key:8",
-    "docs/evidence/r2-temporal/camera.json:generic-api-key:19",
-    "docs/evidence/r2-temporal/camera.json:generic-api-key:61",
-    "docs/evidence/r2-temporal/camera.json:generic-api-key:72",
-    "docs/evidence/r2-temporal/recording.json:generic-api-key:8",
-    "docs/evidence/r2-temporal/recording.json:generic-api-key:19",
-]
-pinned_oids = {
-    "docs/evidence/r2-temporal/camera.json": "5800c5cae3d4a2b4ba1acfa43025b867459f01bf",
-    "docs/evidence/r2-temporal/recording.json": "bd53febb6cfd4fbcb8fc3744cead04df6ca9b868",
-}
-zero_oid = "0" * 40
-
-# 1) Reject any tracked .gitleaks.toml anywhere or any nested tracked .gitleaksignore (even under target/artifacts).
-all_proc = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True)
-bad_tracked = []
-for raw in all_proc.stdout.split(b"\0"):
-    if not raw:
-        continue
-    rel = raw.decode("utf-8", errors="replace")
-    parts = rel.split("/")
-    if ".gitleaks.toml" in parts:
-        bad_tracked.append(rel)
-    elif ".gitleaksignore" in parts and rel != ".gitleaksignore":
-        bad_tracked.append(rel)
-if bad_tracked:
-    sys.stderr.write("ERROR [ci-local]: Unexpected tracked gitleaks override file in git index:\n")
-    for item in bad_tracked:
-        sys.stderr.write(f"  {item}\n")
-    sys.exit(1)
-
-# 2) Verify staged/index root .gitleaksignore is a single stage-0 regular file matching the exact 6-entry policy.
-ign_ls = subprocess.run(["git", "ls-files", "-s", "-z", "--", ".gitleaksignore"], capture_output=True, check=True)
-ign_entries = [e for e in ign_ls.stdout.split(b"\0") if e]
-if len(ign_entries) != 1:
-    sys.stderr.write(f"ERROR [ci-local]: Expected single stage-0 .gitleaksignore in git index (found {len(ign_entries)})\n")
-    sys.exit(1)
-meta_b, path_b = ign_entries[0].split(b"\t", 1)
-mode, _oid, stage = meta_b.decode("ascii").split()
-if path_b != b".gitleaksignore" or stage != "0" or mode != "100644":
-    sys.stderr.write(f"ERROR [ci-local]: Invalid git index entry for .gitleaksignore: mode={mode} stage={stage}\n")
-    sys.exit(1)
-
-staged_ign = subprocess.run(["git", "cat-file", "-p", ":.gitleaksignore"], capture_output=True, check=True).stdout
-if b"\r" in staged_ign:
-    sys.stderr.write("ERROR [ci-local]: Refusing CR byte in staged .gitleaksignore\n")
-    sys.exit(1)
-staged_lines = []
-for line in staged_ign.decode("utf-8").splitlines():
-    stripped = line.strip()
-    if not stripped or stripped.startswith("#"):
-        continue
-    staged_lines.append(stripped)
-if len(staged_lines) != len(set(staged_lines)) or set(staged_lines) != set(expected_ignores):
-    sys.stderr.write(
-        f"ERROR [ci-local]: Unexpected staged .gitleaksignore entries.\nExpected: {expected_ignores}\nActual:   {staged_lines}\n"
-    )
-    sys.exit(1)
-
-# 3) Verify pinned evidence files in git index and full HEAD history.
-paths = list(pinned_oids.keys())
-ls_out = subprocess.run(["git", "ls-files", "-s", "-z", "--", *paths], capture_output=True, check=True).stdout
-seen = {}
-for raw in ls_out.split(b"\0"):
-    if not raw:
-        continue
-    meta_b, path_b = raw.split(b"\t", 1)
-    path = path_b.decode("utf-8", errors="replace")
-    mode, oid, stage = meta_b.decode("ascii").split()
-    if stage != "0" or mode != "100644":
-        sys.stderr.write(f"ERROR [ci-local]: Unexpected index mode/stage ({mode}/{stage}) for pinned file {path}\n")
+if has_git_entry:
+    if stat.S_ISLNK(st_git.st_mode):
+        sys.stderr.write(f"ERROR [ci-local]: Refusing symlinked .git in repository root: {git_entry}\n")
         sys.exit(1)
-    if path in seen:
-        sys.stderr.write(f"ERROR [ci-local]: Duplicate index entry for pinned file {path}\n")
+    if not (stat.S_ISDIR(st_git.st_mode) or stat.S_ISREG(st_git.st_mode)):
+        sys.stderr.write(f"ERROR [ci-local]: Refusing non-regular/non-directory .git in repository root: {git_entry}\n")
         sys.exit(1)
-    if oid != pinned_oids.get(path):
+    if shutil.which("git") is None:
+        sys.stderr.write("ERROR [ci-local]: Repository contains .git but git is not found on PATH\n")
+        sys.exit(1)
+    top_proc = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if top_proc.returncode != 0:
+        sys.stderr.write(f"ERROR [ci-local]: Failed to inspect git repository at {repo_dir}\n")
+        sys.exit(1)
+    git_top = top_proc.stdout.rstrip("\n")
+    if "\n" in git_top or "\r" in git_top or not git_top:
+        sys.stderr.write("ERROR [ci-local]: refusing invalid canonical git toplevel\n")
+        sys.exit(1)
+    st_top = os.lstat(git_top.rstrip("/") or "/")
+    if stat.S_ISLNK(st_top.st_mode) or not stat.S_ISDIR(st_top.st_mode):
+        sys.stderr.write(f"ERROR [ci-local]: invalid git toplevel: {git_top}\n")
+        sys.exit(1)
+    canon_top = os.path.realpath(git_top, strict=True)
+    if canon_top != repo_dir:
+        sys.stderr.write(f"ERROR [ci-local]: git toplevel ({canon_top}) does not match repository root ({repo_dir})\n")
+        sys.exit(1)
+    in_git_repo = 1
+
+    # 1) Reject any tracked .gitleaks.toml anywhere or any nested tracked .gitleaksignore (even under target/artifacts).
+    all_proc = subprocess.run(["git", "ls-files", "-z"], capture_output=True, check=True)
+    bad_tracked = []
+    for raw in all_proc.stdout.split(b"\0"):
+        if not raw:
+            continue
+        rel = raw.decode("utf-8", errors="replace")
+        parts = rel.split("/")
+        if ".gitleaks.toml" in parts:
+            bad_tracked.append(rel)
+        elif ".gitleaksignore" in parts and rel != ".gitleaksignore":
+            bad_tracked.append(rel)
+    if bad_tracked:
+        sys.stderr.write("ERROR [ci-local]: Unexpected tracked gitleaks override file in git index:\n")
+        for item in bad_tracked:
+            sys.stderr.write(f"  {item}\n")
+        sys.exit(1)
+
+    # 2) Verify staged/index root .gitleaksignore is a single stage-0 regular file matching the exact 6-entry policy.
+    ign_ls = subprocess.run(["git", "ls-files", "-s", "-z", "--", ".gitleaksignore"], capture_output=True, check=True)
+    ign_entries = [e for e in ign_ls.stdout.split(b"\0") if e]
+    if len(ign_entries) != 1:
+        sys.stderr.write(f"ERROR [ci-local]: Expected single stage-0 .gitleaksignore in git index (found {len(ign_entries)})\n")
+        sys.exit(1)
+    meta_b, path_b = ign_entries[0].split(b"\t", 1)
+    mode, _oid, stage = meta_b.decode("ascii").split()
+    if path_b != b".gitleaksignore" or stage != "0" or mode != "100644":
+        sys.stderr.write(f"ERROR [ci-local]: Invalid git index entry for .gitleaksignore: mode={mode} stage={stage}\n")
+        sys.exit(1)
+
+    staged_ign = subprocess.run(["git", "cat-file", "-p", ":.gitleaksignore"], capture_output=True, check=True).stdout
+    if b"\r" in staged_ign:
+        sys.stderr.write("ERROR [ci-local]: Refusing CR byte in staged .gitleaksignore\n")
+        sys.exit(1)
+    staged_lines = []
+    for line in staged_ign.decode("utf-8").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        staged_lines.append(stripped)
+    if len(staged_lines) != len(set(staged_lines)) or set(staged_lines) != set(expected_ignores):
         sys.stderr.write(
-            f"ERROR [ci-local]: Staged/index blob OID mismatch for {path}: got {oid}, expected {pinned_oids.get(path)}\n"
+            f"ERROR [ci-local]: Unexpected staged .gitleaksignore entries.\nExpected: {expected_ignores}\nActual:   {staged_lines}\n"
         )
         sys.exit(1)
-    seen[path] = oid
-if set(seen.keys()) != set(pinned_oids.keys()):
-    sys.stderr.write(f"ERROR [ci-local]: Missing pinned file(s) in git index: {sorted(set(pinned_oids) - set(seen))}\n")
-    sys.exit(1)
 
-if subprocess.run(["git", "rev-parse", "--verify", "HEAD"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
-    log_out = subprocess.check_output(
-        ["git", "log", "-m", "--no-renames", "--format=", "--raw", "--no-abbrev", "HEAD", "--", *paths],
-        text=True,
-    )
-    for line in log_out.splitlines():
-        if not line.startswith(":"):
+    # 3) Verify pinned evidence files in git index and full HEAD history.
+    paths = list(pinned_oids.keys())
+    ls_out = subprocess.run(["git", "ls-files", "-s", "-z", "--", *paths], capture_output=True, check=True).stdout
+    seen = {}
+    for raw in ls_out.split(b"\0"):
+        if not raw:
             continue
-        meta, path = line.split("\t", 1)
-        if path not in pinned_oids:
-            sys.stderr.write(f"ERROR [ci-local]: Unexpected git log --raw path entry: {path!r}\n")
+        meta_b, path_b = raw.split(b"\t", 1)
+        path = path_b.decode("utf-8", errors="replace")
+        mode, oid, stage = meta_b.decode("ascii").split()
+        if stage != "0" or mode != "100644":
+            sys.stderr.write(f"ERROR [ci-local]: Unexpected index mode/stage ({mode}/{stage}) for pinned file {path}\n")
             sys.exit(1)
-        fields = meta.lstrip(":").split()
-        old_oid, new_oid = fields[2], fields[3]
-        allowed = {zero_oid, pinned_oids[path]}
-        if old_oid not in allowed or new_oid not in allowed:
+        if path in seen:
+            sys.stderr.write(f"ERROR [ci-local]: Duplicate index entry for pinned file {path}\n")
+            sys.exit(1)
+        if oid != pinned_oids.get(path):
             sys.stderr.write(
-                f"ERROR [ci-local]: Unpinned git history blob OID for {path}: old={old_oid} new={new_oid} (expected in {sorted(allowed)})\n"
+                f"ERROR [ci-local]: Staged/index blob OID mismatch for {path}: got {oid}, expected {pinned_oids.get(path)}\n"
             )
             sys.exit(1)
+        seen[path] = oid
+    if set(seen.keys()) != set(pinned_oids.keys()):
+        sys.stderr.write(f"ERROR [ci-local]: Missing pinned file(s) in git index: {sorted(set(pinned_oids) - set(seen))}\n")
+        sys.exit(1)
+
+    if subprocess.run(["git", "rev-parse", "--verify", "HEAD"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0:
+        log_out = subprocess.check_output(
+            ["git", "log", "-m", "--no-renames", "--format=", "--raw", "--no-abbrev", "HEAD", "--", *paths],
+            text=True,
+        )
+        for line in log_out.splitlines():
+            if not line.startswith(":"):
+                continue
+            meta, path = line.split("\t", 1)
+            if path not in pinned_oids:
+                sys.stderr.write(f"ERROR [ci-local]: Unexpected git log --raw path entry: {path!r}\n")
+                sys.exit(1)
+            fields = meta.lstrip(":").split()
+            old_oid, new_oid = fields[2], fields[3]
+            allowed = {zero_oid, pinned_oids[path]}
+            if old_oid not in allowed or new_oid not in allowed:
+                sys.stderr.write(
+                    f"ERROR [ci-local]: Unpinned git history blob OID for {path}: old={old_oid} new={new_oid} (expected in {sorted(allowed)})\n"
+                )
+                sys.exit(1)
+
+with open(git_state_out, "w", encoding="ascii") as sf:
+    sf.write(f"{in_git_repo}\n")
 PY
-  fi
+  IFS= read -r IN_GIT_REPO < "$git_state_file"
 
   printf 'Gitleaks policy verified: zero .gitleaks.toml, exact 6-entry .gitleaksignore, pinned evidence files intact.\n'
 }
@@ -918,6 +1053,52 @@ try:
             continue
         if stage_one(root_fd, scan_root_fd, rel):
             copied += 1
+    if mode == "git":
+        def walk_special(cur_path, rel_prefix, is_root):
+            added = 0
+            with os.scandir(cur_path) as it:
+                for entry in it:
+                    name = entry.name
+                    rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                    try:
+                        st_e = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        st_e = None
+                    if st_e is not None and stat.S_ISDIR(st_e.st_mode):
+                        if name == ".git" or (is_root and name in heavy_top_dirs):
+                            continue
+                        added += walk_special(entry.path, rel, False)
+                    elif st_e is None or not (stat.S_ISREG(st_e.st_mode) or stat.S_ISLNK(st_e.st_mode)):
+                        if rel not in seen:
+                            seen.add(rel)
+                            if stage_one(root_fd, scan_root_fd, rel):
+                                added += 1
+            return added
+
+        copied += walk_special(repo_dir, "", True)
+    else:
+        def walk_nongit(cur_path, rel_prefix, is_root):
+            added = 0
+            with os.scandir(cur_path) as it:
+                for entry in it:
+                    name = entry.name
+                    rel = f"{rel_prefix}/{name}" if rel_prefix else name
+                    try:
+                        st_e = entry.stat(follow_symlinks=False)
+                    except OSError:
+                        st_e = None
+                    if st_e is not None and stat.S_ISDIR(st_e.st_mode):
+                        if name == ".git" or (is_root and name in heavy_top_dirs):
+                            continue
+                        added += walk_nongit(entry.path, rel, False)
+                    else:
+                        if rel not in seen:
+                            seen.add(rel)
+                            if stage_one(root_fd, scan_root_fd, rel):
+                                added += 1
+            return added
+
+        copied += walk_nongit(repo_dir, "", True)
 finally:
     os.close(scan_root_fd)
     os.close(root_fd)
@@ -945,7 +1126,6 @@ run_gitleaks_dir() {
 }
 
 run_gitleaks_scan() {
-  detect_git_repo
   safe_rm_dir "$CI_WORK/wt-scan"
   mkdir -p -m 700 -- "$CI_WORK/wt-scan"
 
@@ -972,9 +1152,6 @@ run_gitleaks_scan() {
     local wt_untracked="$CI_WORK/wt-untracked.nul"
     git diff --no-renames -z --name-only --diff-filter=d > "$wt_tracked"
     git ls-files -z --others --exclude-standard > "$wt_untracked"
-    find . \
-      \( -type d \( -name '.git' -o -path './target' -o -path './artifacts' \) -prune \) \
-      -o \( ! -type d ! -type f ! -type l \) -print0 >> "$wt_untracked"
 
     copied="$(copy_for_scan_batch git "$wt_tracked" "$wt_untracked")"
     if (( copied > 0 )); then
@@ -985,12 +1162,7 @@ run_gitleaks_scan() {
 
     (( scans_run > 0 )) || die "No commits, staged changes, or working-tree files were scanned by gitleaks in $REPO_DIR"
   else
-    local nongit_files="$CI_WORK/nongit-files.nul"
-    find . \
-      \( -type d \( -name '.git' -o -path './target' -o -path './artifacts' \) -prune \) \
-      -o \( ! -type d \) -print0 > "$nongit_files"
-
-    copied="$(copy_for_scan_batch nongit "" "$nongit_files")"
+    copied="$(copy_for_scan_batch nongit "" "")"
     (( copied > 0 )) || die "No files found to scan in non-git directory $REPO_DIR"
     printf 'Scanning %d non-git file(s) with gitleaks dir...\n' "$copied"
     (
@@ -1005,7 +1177,6 @@ if (( SKIP_GITLEAKS == 0 )); then
   run_stage "gitleaks override & evidence pin preflight" check_gitleaks_policy
   command -v gitleaks >/dev/null 2>&1 \
     || die "gitleaks is required on PATH (pass --skip-gitleaks or FLEET_CI_SKIP_GITLEAKS=1 outside strict mode to bypass)"
-  detect_git_repo
 else
   warn "Skipping gitleaks secret scan (--skip-gitleaks / FLEET_CI_SKIP_GITLEAKS=1)"
 fi
