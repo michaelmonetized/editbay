@@ -7,6 +7,7 @@ license.workspace = true
 description = "EditBay's native document and durable project/recovery foundation"
 
 [features]
+default = ["json-schema"]
 json-schema = ["dep:schemars"]
 
 [dependencies]

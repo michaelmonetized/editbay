@@ -11,14 +11,14 @@ rust-version = "1.95"
 license = "MIT"
 
 [workspace.dependencies]
-serde = { version = "1.0", features = ["derive"] }
+serde = { version = "1.0", features = ["derive", "rc"] }
 serde_json = "1.0"
 uuid = { version = "1.25", features = ["v4", "serde"] }
 sha2 = "0.10"
 thiserror = "2.0"
 fs2 = "0.4"
 tempfile = "3.27"
-rustix = { version = "1.1.5", features = ["fs"] }
+rustix = { version = "1.1.5", features = ["fs", "process"] }
 wgpu = "=30.0.1"
 pollster = "0.4"
 half = "2.7"
@@ -29,9 +29,9 @@ cc = "1"
 pkg-config = "0.3"
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-27"] }
 libc = { version = "0.2", features = ["extra_traits"] }
-schemars = { version = "1", features = ["uuid1"] }
-rmcp = { version = "=3.5.0", default-features = false, features = ["macros", "server", "transport-io"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+schemars = { version = "1", features = ["uuid1", "chrono04"] }
+rmcp = { version = "=3.5.0", default-features = false, features = ["macros", "server", "transport-io", "client", "transport-child-process"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "sync", "process", "time"] }
 eframe = { version = "=0.36.1", default-features = false, features = ["accesskit", "default_fonts", "wayland", "x11", "wgpu"] }
 
 [patch.crates-io]
@@ -41,7 +41,6 @@ egui-winit = { path = "vendor/egui-winit" }
 
 [profile.dev]
 debug = 0
-incremental = false
 
 [profile.dev.package.sha2]
 opt-level = 3

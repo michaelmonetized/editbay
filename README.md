@@ -168,7 +168,7 @@ Also install the matching Vulkan driver package for your GPU if not already pres
 - **Five FFmpeg development libraries**: `libavformat`, `libavcodec`, `libavutil`, `libswscale`, and `libswresample` plus the `ffmpeg` and `ffprobe` CLIs (all provided by Arch's standard `ffmpeg` package; no legacy FFmpeg 5 pin).
 - **Audio libraries**: `libpipewire-0.3 >= 1.4.0`, `libspa-0.2` (`pipewire`), `dbus-1` (`dbus`, for realtime audio thread priority), and `alsa` (`alsa-lib`).
 - **Runtime desktop & fonts**: Vulkan ICD + `/dev/dri/renderD*`, Wayland or X11 display session, `xdg-desktop-portal` (native file chooser), and `LiberationSans-Regular.ttf` (`ttf-liberation` or repo `assets/liberation/LiberationSans-Regular.ttf`).
-- **Disk and compile expectations**: Plan for at least `5 GiB` free disk space before compiling from source (`[profile.dev]` sets `incremental = false` with `opt-level = 2/3` on core/audio/font crates; `[profile.release]` uses `lto = "thin"` and `codegen-units = 1`).
+- **Disk and compile expectations**: Plan for at least `5 GiB` free disk space before compiling from source (`[profile.dev]` sets `debug = 0` with `opt-level = 2/3` on core/audio/font crates and incremental compilation enabled locally; `[profile.release]` uses `lto = "thin"` and `codegen-units = 1`).
 - **Optional bundle packing (`editbay-install pack`)**: Requires `pacman`, `ldd`, `/usr/share/pipewire/client.conf`, and `/usr/share/licenses/{spdx,common}`.
 
 Verify your machine at any time with `./scripts/doctor.sh` (read-only O(1) checks by default).
