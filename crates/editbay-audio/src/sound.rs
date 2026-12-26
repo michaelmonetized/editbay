@@ -116,6 +116,7 @@ pub struct SoundRenderer<P: PcmProvider = NativePcmCache> {
     cancel: Cancellation,
     owner: Arc<()>,
     kernels: Kernels,
+    mix_scratch: Vec<f64>,
 }
 impl SoundRenderer {
     /// Bind one compiled sound graph to bounded native PCM reads.
@@ -178,6 +179,7 @@ impl<P: PcmProvider> SoundRenderer<P> {
             cancel,
             owner: Arc::new(()),
             kernels: Kernels::new(budget.kernel_bytes, budget.kernel_entries),
+            mix_scratch: Vec::new(),
         })
     }
 
@@ -194,21 +196,32 @@ impl<P: PcmProvider> SoundRenderer<P> {
         let count = frames as usize * channels;
         let bytes = count * 4;
         let mut operations = 0usize;
+        let mut source_points = Vec::with_capacity(plan.sources().len());
         for source in plan.sources() {
-            for sample in source.samples.iter().flatten() {
-                let point = point(*sample)?;
-                operations =
-                    operations
-                        .checked_add(point.taps().checked_mul(channels).ok_or_else(|| {
-                            Error::Invalid("sound operation count overflow".into())
-                        })?)
-                        .ok_or_else(|| Error::Invalid("sound operation count overflow".into()))?;
+            let mut points = Vec::with_capacity(source.samples.len());
+            for sample in &source.samples {
+                let prepared = match sample {
+                    Some(sample) => {
+                        let p = point(*sample)?;
+                        operations = operations
+                            .checked_add(p.taps().checked_mul(channels).ok_or_else(|| {
+                                Error::Invalid("sound operation count overflow".into())
+                            })?)
+                            .ok_or_else(|| {
+                                Error::Invalid("sound operation count overflow".into())
+                            })?;
+                        if operations > self.budget.operations {
+                            return Err(Error::Invalid(
+                                "sound interpolation exceeds its operation budget".into(),
+                            ));
+                        }
+                        Some(p)
+                    }
+                    None => None,
+                };
+                points.push(prepared);
             }
-        }
-        if operations > self.budget.operations {
-            return Err(Error::Invalid(
-                "sound interpolation exceeds its operation budget".into(),
-            ));
+            source_points.push(points);
         }
         self.live
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |live| {
@@ -222,14 +235,12 @@ impl<P: PcmProvider> SoundRenderer<P> {
             bytes,
             live: self.live.clone(),
         };
-        let mut mixed = vec![0f64; count];
-        for source in plan.sources() {
+        if self.mix_scratch.len() < count {
+            self.mix_scratch.resize(count, 0.0);
+        }
+        self.mix_scratch[..count].fill(0.0);
+        for (source, points) in plan.sources().iter().zip(&source_points) {
             self.check()?;
-            let points = source
-                .samples
-                .iter()
-                .map(|s| s.map(point).transpose())
-                .collect::<Result<Vec<_>>>()?;
             let Some(start) = points.iter().flatten().map(|p| p.start).min() else {
                 continue;
             };
@@ -245,16 +256,23 @@ impl<P: PcmProvider> SoundRenderer<P> {
             }
             SourceMix {
                 source: &source.samples,
-                points: &points,
+                points,
                 input: input.pcm().samples(),
                 first: start,
                 channels,
             }
-            .mix(&mut mixed, &mut self.kernels, &self.cancel)?;
+            .mix(
+                &mut self.mix_scratch[..count],
+                &mut self.kernels,
+                &self.cancel,
+            )?;
             self.pcm.validate_result(&input)?;
         }
         self.check()?;
-        let samples = mixed.into_iter().map(|v| v as f32).collect::<Vec<_>>();
+        let samples = self.mix_scratch[..count]
+            .iter()
+            .map(|&v| v as f32)
+            .collect::<Vec<_>>();
         if samples.iter().any(|v| !v.is_finite()) {
             return Err(Error::Invalid(
                 "mixed sound exceeds finite float headroom".into(),
@@ -317,6 +335,7 @@ impl<P: PcmProvider> SoundRenderer<P> {
     pub fn clear(&mut self) {
         self.pcm.clear();
         self.kernels.clear();
+        self.mix_scratch = Vec::new();
         self.owner = Arc::new(());
     }
     fn check(&self) -> Result<()> {
@@ -354,28 +373,58 @@ impl SourceMix<'_> {
                 for (value, sample) in out.iter_mut().zip(&self.input[index..index + channels]) {
                     *value += f64::from(*sample) * gain;
                 }
+            } else if let Some(kernel) = kernels.get(point) {
+                let normalization = kernel.normalization;
+                if !normalization.is_finite() || normalization.abs() < 0.5 {
+                    return Err(Error::Invalid("invalid sound interpolation kernel".into()));
+                }
+                let base = (point.origin + kernel.first_relative - self.first) as usize * channels;
+                let window = &self.input[base..base + kernel.weights.len() * channels];
+                match channels {
+                    1 => {
+                        let mut s0 = 0.0f64;
+                        for (&sample, &weight) in window.iter().zip(&kernel.weights) {
+                            s0 += f64::from(sample) * weight;
+                        }
+                        out[0] += s0 * gain / normalization;
+                    }
+                    2 => {
+                        let (mut s0, mut s1) = (0.0f64, 0.0f64);
+                        for (pair, &weight) in window.as_chunks::<2>().0.iter().zip(&kernel.weights)
+                        {
+                            s0 += f64::from(pair[0]) * weight;
+                            s1 += f64::from(pair[1]) * weight;
+                        }
+                        out[0] += s0 * gain / normalization;
+                        out[1] += s1 * gain / normalization;
+                    }
+                    _ => {
+                        let mut sum = [0f64; 64];
+                        let acc = &mut sum[..channels];
+                        for (frame_samples, &weight) in
+                            window.chunks_exact(channels).zip(&kernel.weights)
+                        {
+                            for (value, &sample) in acc.iter_mut().zip(frame_samples) {
+                                *value += f64::from(sample) * weight;
+                            }
+                        }
+                        for channel in 0..channels {
+                            out[channel] += acc[channel] * gain / normalization;
+                        }
+                    }
+                }
             } else {
                 let mut sum = [0f64; 64];
                 let mut normalization = 0.;
-                let mut accumulate = |relative: i64, weight: f64| {
-                    let offset = (point.origin + relative - self.first) as usize * channels;
-                    for (value, sample) in sum[..channels]
-                        .iter_mut()
-                        .zip(&self.input[offset..offset + channels])
-                    {
-                        *value += f64::from(*sample) * weight;
-                    }
-                };
-                if let Some(kernel) = kernels.get(point) {
-                    normalization = kernel.normalization;
-                    for tap in kernel.weights.iter() {
-                        accumulate(tap.relative, tap.weight);
-                    }
-                } else {
-                    for relative in point.start - point.origin..point.end - point.origin {
-                        if let Some(weight) = point.weight(relative) {
-                            normalization += weight;
-                            accumulate(relative, weight);
+                for relative in point.start - point.origin..point.end - point.origin {
+                    if let Some(weight) = point.weight(relative) {
+                        normalization += weight;
+                        let offset = (point.origin + relative - self.first) as usize * channels;
+                        for (value, sample) in sum[..channels]
+                            .iter_mut()
+                            .zip(&self.input[offset..offset + channels])
+                        {
+                            *value += f64::from(*sample) * weight;
                         }
                     }
                 }
