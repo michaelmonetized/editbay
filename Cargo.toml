@@ -28,7 +28,7 @@ audio_thread_priority = "=0.35.1"
 cc = "1"
 pkg-config = "0.3"
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "load-dynamic", "api-27"] }
-libc = "0.2"
+libc = { version = "0.2", features = ["extra_traits"] }
 schemars = { version = "1", features = ["uuid1"] }
 rmcp = { version = "=3.5.0", default-features = false, features = ["macros", "server", "transport-io"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
