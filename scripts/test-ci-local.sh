@@ -4,6 +4,28 @@
 # and real bash/python3/git/gitleaks; never mutates the repository or host HOME.
 set -euo pipefail
 
+unset CDPATH BASH_ENV ENV
+for _tci_var in "${!PYTHON@}" "${!GIT_@}" "${!GITLEAKS_@}"; do
+  unset "$_tci_var"
+done
+unset _tci_var
+export PYTHONDONTWRITEBYTECODE=1
+
+# Validate EDITBAY_CI_TEST_JOBS early (before resolving tools or creating temp dirs).
+if [[ -n "${EDITBAY_CI_TEST_JOBS:-}" ]]; then
+  if [[ ! "$EDITBAY_CI_TEST_JOBS" =~ ^[1-9][0-9]*$ ]]; then
+    printf 'FAIL: EDITBAY_CI_TEST_JOBS must be a positive integer (got '\''%s'\'')\n' "$EDITBAY_CI_TEST_JOBS" >&2
+    exit 1
+  fi
+fi
+
+# Prevent nested recursive self-invocation (e.g. fork-bomb protection during CLI self-tests).
+if [[ "${_EDITBAY_CI_TEST_ACTIVE:-0}" == "1" ]]; then
+  printf 'FAIL: Refusing nested recursive invocation of scripts/test-ci-local.sh\n' >&2
+  exit 1
+fi
+export _EDITBAY_CI_TEST_ACTIVE=1
+
 SCRIPT_SOURCE="${BASH_SOURCE[0]}"
 [[ -f "$SCRIPT_SOURCE" && ! -L "$SCRIPT_SOURCE" ]] || {
   printf 'FAIL: missing or symlinked test script: %s\n' "$SCRIPT_SOURCE" >&2
@@ -15,6 +37,25 @@ CI_LOCAL="$ROOT/scripts/ci-local.sh"
 PASS_COUNT=0
 TEST_ROOT=""
 CLEANUP_DONE=0
+declare -a ACTIVE_PIDS=()
+
+_kill_tree() {
+  local parent="$1"
+  local proc_dir="" cpid="" line="" rest="" _st="" _ppid="" _rest=""
+  for proc_dir in /proc/[0-9]*; do
+    [[ -r "$proc_dir/stat" ]] || continue
+    IFS= read -r line < "$proc_dir/stat" 2>/dev/null || continue
+    rest="${line##*') '}"
+    read -r _st _ppid _rest <<< "$rest"
+    if [[ "$_ppid" == "$parent" ]]; then
+      cpid="${proc_dir#/proc/}"
+      if [[ -n "$cpid" && "$cpid" != "$parent" && "$cpid" != "$$" ]]; then
+        _kill_tree "$cpid"
+        kill -TERM "$cpid" 2>/dev/null || true
+      fi
+    fi
+  done
+}
 
 safe_rm_dir() {
   local d="$1"
@@ -30,14 +71,27 @@ cleanup() {
     return "$rc"
   fi
   CLEANUP_DONE=1
+  trap '' INT TERM HUP
   set +e
+  local pid=""
+  for pid in "${ACTIVE_PIDS[@]+"${ACTIVE_PIDS[@]}"}"; do
+    [[ -n "$pid" ]] || continue
+    _kill_tree "$pid"
+    kill -TERM "$pid" 2>/dev/null || true
+  done
+  for pid in "${ACTIVE_PIDS[@]+"${ACTIVE_PIDS[@]}"}"; do
+    [[ -n "$pid" ]] || continue
+    wait "$pid" 2>/dev/null || true
+  done
+  ACTIVE_PIDS=()
   safe_rm_dir "${TEST_ROOT:-}"
   return "$rc"
 }
 
 on_signal() {
   local sig_rc="$1"
-  trap - INT TERM HUP
+  trap '' INT TERM HUP
+  set +e
   cleanup
   exit "$sig_rc"
 }
@@ -57,30 +111,52 @@ fail() {
   exit 1
 }
 
+resolve_bin_optional() {
+  local name="$1"
+  local -a search_dirs=()
+  local dir d_norm cand resolved home_clean="${HOME:-}"
+  IFS=':' read -r -a search_dirs <<< "${PATH:-}"
+  search_dirs+=("/usr/local/bin" "/usr/bin" "/bin")
+  while [[ "$home_clean" != "/" && "$home_clean" == */ ]]; do
+    home_clean="${home_clean%/}"
+  done
+  if [[ -n "$home_clean" && "$home_clean" == /* && "$home_clean" != "/" && ! -L "$home_clean" && -d "$home_clean/.local/bin" ]]; then
+    search_dirs+=("$home_clean/.local/bin")
+  fi
+  for dir in "${search_dirs[@]+"${search_dirs[@]}"}"; do
+    [[ -n "$dir" && "$dir" == /* ]] || continue
+    d_norm="$dir"
+    while [[ "$d_norm" != "/" && "$d_norm" == */ ]]; do
+      d_norm="${d_norm%/}"
+    done
+    [[ "$d_norm" != "/" ]] || continue
+    case "$d_norm" in
+      */mise/shims|*/.asdf/shims|*/.vite-plus/bin) continue ;;
+    esac
+    cand="$d_norm/$name"
+    [[ -f "$cand" && -x "$cand" ]] || continue
+    resolved="$(readlink -f -- "$cand" 2>/dev/null || true)"
+    [[ -n "$resolved" && -f "$resolved" && -x "$resolved" ]] || continue
+    case "$resolved" in
+      */mise/shims/*|*/.asdf/shims/*|*/.vite-plus/bin/*) continue ;;
+    esac
+    case "$(basename -- "$resolved")" in
+      mise|asdf|vp) continue ;;
+    esac
+    printf '%s\n' "$resolved"
+    return 0
+  done
+  return 1
+}
+
 resolve_bin() {
   local name="$1"
   local found=""
-  if found="$(command -v "$name" 2>/dev/null)"; then
-    local real
-    real="$(readlink -f -- "$found")"
-    # Avoid mise shims (they fail under isolated fixture HOME with untrusted config errors).
-    if [[ "$found" == */mise/shims/* || "$(basename -- "$real")" == "mise" ]]; then
-      if [[ -x "/usr/bin/$name" ]]; then
-        readlink -f -- "/usr/bin/$name"
-        return 0
-      elif [[ -x "/bin/$name" ]]; then
-        readlink -f -- "/bin/$name"
-        return 0
-      fi
-    fi
-    printf '%s\n' "$real"
+  if found="$(resolve_bin_optional "$name")"; then
+    printf '%s\n' "$found"
     return 0
   fi
-  if [[ -n "${HOME:-}" && -x "$HOME/.local/bin/$name" ]]; then
-    readlink -f -- "$HOME/.local/bin/$name"
-    return 0
-  fi
-  fail "required host binary not found on PATH: $name"
+  fail "required non-shim host binary not found on PATH: $name"
 }
 
 REAL_BASH="$(resolve_bin bash)"
@@ -98,16 +174,24 @@ done
 
 # Pick a disk-backed scratch parent disjoint from $ROOT (never /tmp tmpfs).
 SCRATCH_PARENT=""
-if [[ -n "${TMPDIR:-}" && -d "$TMPDIR" && ! -L "$TMPDIR" ]]; then
-  cand="$(readlink -f -- "$TMPDIR")"
+tmp_clean="${TMPDIR:-}"
+while [[ "$tmp_clean" != "/" && "$tmp_clean" == */ ]]; do
+  tmp_clean="${tmp_clean%/}"
+done
+if [[ -n "$tmp_clean" && "$tmp_clean" == /* && "$tmp_clean" != "/" && -d "$tmp_clean" && ! -L "$tmp_clean" ]]; then
+  cand="$(readlink -f -- "$tmp_clean" 2>/dev/null || true)"
   cand_fs="$(LC_ALL=C stat -f -c '%T' -- "$cand" 2>/dev/null || true)"
-  if [[ "$cand" != "$ROOT" && "$cand" != "$ROOT/"* && "$cand_fs" != "tmpfs" && "$cand_fs" != "ramfs" ]]; then
+  if [[ -n "$cand" && "$cand" != "$ROOT" && "$cand" != "$ROOT/"* && -n "$cand_fs" && "$cand_fs" != "tmpfs" && "$cand_fs" != "ramfs" && -w "$cand" ]]; then
     SCRATCH_PARENT="$cand"
   fi
 fi
 if [[ -z "$SCRATCH_PARENT" ]]; then
-  [[ -n "${HOME:-}" && -d "$HOME" && ! -L "$HOME" ]] || fail "HOME must be a non-symlink directory"
-  home_real="$(readlink -f -- "$HOME")"
+  home_clean="${HOME:-}"
+  while [[ "$home_clean" != "/" && "$home_clean" == */ ]]; do
+    home_clean="${home_clean%/}"
+  done
+  [[ -n "$home_clean" && "$home_clean" == /* && -d "$home_clean" && ! -L "$home_clean" ]] || fail "HOME must be a non-symlink directory"
+  home_real="$(readlink -f -- "$home_clean")"
   mkdir -p -- "$home_real/.cache"
   SCRATCH_PARENT="$home_real/.cache"
 fi
@@ -164,6 +248,7 @@ EOF
     chmod 0755 "$bin_dir/$stub_cmd"
   done
 
+  ln -sf "$REAL_BASH" "$bin_dir/bash"
   ln -sf "$REAL_PYTHON3" "$bin_dir/python3"
   if [[ "$inc_gitleaks" == "1" ]]; then
     ln -sf "$REAL_GITLEAKS" "$bin_dir/gitleaks"
@@ -174,13 +259,10 @@ EOF
 
   local tool resolved
   for tool in \
-    bash sh cc pkg-config sha256sum find mktemp mkdir rm cp mv chmod \
+    sh cc pkg-config sha256sum find mktemp mkdir rm cp mv chmod \
     dirname basename env awk grep sed tr cat uname sort tail head ls stat wc readlink; do
-    if resolved="$(command -v "$tool" 2>/dev/null)"; then
-      resolved="$(readlink -f -- "$resolved")"
-      if [[ ! -e "$bin_dir/$tool" ]]; then
-        ln -sf "$resolved" "$bin_dir/$tool"
-      fi
+    if [[ ! -e "$bin_dir/$tool" ]] && resolved="$(resolve_bin_optional "$tool")"; then
+      ln -sf "$resolved" "$bin_dir/$tool"
     fi
   done
 }
@@ -440,10 +522,47 @@ mkdir -p -- "$FX_REPO/target"
 printf '[allowlist]\n' > "$FX_REPO/target/.gitleaks.toml"
 git_clean "$FX_REPO" add -f target/.gitleaks.toml
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
-git_clean "$FX_REPO" rm -q -f target/.gitleaks.toml
-rm -rf -- "$FX_REPO/target"
 assert_rc 1 "tracked target/.gitleaks.toml caught via git ls-files"
 assert_match "Unexpected tracked gitleaks override file" "tracked pruned toml msg"
+
+# Staged-only deleted .gitleaks.toml (in git index only, absent from working tree) still caught
+rm -f -- "$FX_REPO/target/.gitleaks.toml"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+git_clean "$FX_REPO" rm -q -f --cached target/.gitleaks.toml
+rm -rf -- "$FX_REPO/target"
+assert_rc 1 "staged-only deleted target/.gitleaks.toml caught via git ls-files"
+assert_match "Unexpected tracked gitleaks override file" "staged-only toml msg"
+
+# Invalid UTF-8 in working-tree .gitleaksignore fails closed cleanly (zero Python traceback)
+printf '\xff\xfe\n' > "$FX_REPO/.gitleaksignore"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+git_clean "$FX_REPO" checkout -q -- .gitleaksignore
+assert_rc 1 "invalid UTF-8 in .gitleaksignore rejected"
+assert_match "Refusing invalid UTF-8 in \\.gitleaksignore" "invalid utf8 ignore msg"
+if grep -Fq "Traceback (most recent call last)" <<< "$LAST_OUT"; then
+  fail "invalid UTF-8 .gitleaksignore emitted raw Python traceback"
+fi
+
+# Failing git ls-files -z MUST fail closed cleanly (zero Python traceback)
+FAIL_GIT_BIN="$FX_DIR/fail-git-bin"
+mkdir -p -- "$FAIL_GIT_BIN"
+cp -a -- "$FX_BIN"/. "$FAIL_GIT_BIN/"
+rm -f -- "$FAIL_GIT_BIN/git"
+cat > "$FAIL_GIT_BIN/git" <<EOF
+#!/usr/bin/env bash
+if [[ "\${1:-}" == "ls-files" ]]; then
+  echo "fatal: simulated corrupted git index" >&2
+  exit 128
+fi
+exec "$REAL_GIT" "\$@"
+EOF
+chmod 0755 "$FAIL_GIT_BIN/git"
+run_ci "$FX_HOME" "$FAIL_GIT_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 1 "failing git ls-files -z fails closed cleanly"
+assert_match "git ls-files -z during gitleaks override check failed" "failing git ls-files msg"
+if grep -Fq "Traceback (most recent call last)" <<< "$LAST_OUT"; then
+  fail "failing git ls-files -z emitted raw Python traceback"
+fi
 
 # Extra entry appended to working-tree .gitleaksignore rejected
 printf 'src/main.rs:generic-api-key:1\n' >> "$FX_REPO/.gitleaksignore"
@@ -732,7 +851,29 @@ rm -f -- "$FX_REPO/scripts"
 mv "$FX_DIR/real-scripts" "$FX_REPO/scripts"
 assert_rc 1 "symlinked scripts/ directory rejected"
 assert_match "scripts directory missing or symlink" "symlink scripts msg"
-pass "TMPDIR, HOME/.cache, .git, and scripts/ symlink/path hardening"
+
+# Missing HOME rejected by batched startup path validation
+run_ci "$FX_DIR/missing-home" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 1 "missing HOME rejected by validate_startup_paths_py"
+assert_match "HOME does not exist" "missing HOME msg"
+
+# Symlinked ci-local.sh script path rejected
+SYM_SCRIPT="$FX_DIR/ci-local-link.sh"
+ln -s "$CI_LOCAL" "$SYM_SCRIPT"
+LAST_RC=0
+LAST_OUT="$(env -i \
+  "HOME=$FX_HOME" \
+  "PATH=$FX_BIN" \
+  "LANG=C.UTF-8" \
+  "LC_ALL=C.UTF-8" \
+  "TMPDIR=$FX_TMP" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" \
+  "_EDITBAY_CI_ACTIVE_REPO=${_EDITBAY_CI_ACTIVE_REPO:-$ROOT}" \
+  "$REAL_BASH" -- "$SYM_SCRIPT" 2>&1)" || LAST_RC=$?
+rm -f -- "$SYM_SCRIPT"
+assert_rc 1 "symlinked ci-local.sh script path rejected"
+assert_match "Refusing missing or symlinked script path" "symlinked script msg"
+pass "TMPDIR, HOME/.cache, .git, scripts/, and startup-path symlink/path hardening"
 }
 
 group_7() {
@@ -879,65 +1020,243 @@ pass "O_NOFOLLOW symlink escape, broken symlink, symlinked ancestor dir, and FIF
 }
 
 group_10() {
-# 10. Same-repo recursion guard (_EDITBAY_CI_ACTIVE_REPO)
+# 10. Same-repo recursion guard (_EDITBAY_CI_ACTIVE_REPO, including trailing slash)
 make_fixture_case "recursion-guard" 1 1 1
 run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "_EDITBAY_CI_ACTIVE_REPO=$FX_REPO" --
 assert_rc 1 "same-repo recursion guard fails closed"
 assert_match "Refusing nested recursive invocation" "recursion guard msg"
-pass "same-repo recursion guard"
+
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" "_EDITBAY_CI_ACTIVE_REPO=$FX_REPO/" --
+assert_rc 1 "trailing-slash same-repo recursion guard fails closed"
+assert_match "Refusing nested recursive invocation" "trailing-slash recursion guard msg"
+pass "same-repo recursion guard (canonical and trailing slash)"
 }
 
-# Run all 10 independent fixture groups in parallel (bounded for OOM-safety).
+group_11() {
+# 11. Non-shim python3 discovery, orphan integration-test guard, and EDITBAY_CI_TEST_JOBS validation
+make_fixture_case "python-shims-and-orphans" 1 1 1
+
+# (a) $HOME/.local/share/mise/shims/python3 is deferred behind real PATH python3 by bootstrap_path.
+mkdir -p -- "$FX_HOME/.local/share/mise/shims"
+printf '#!/usr/bin/env bash\necho "poison mise shim invoked" >&2\nexit 97\n' \
+  > "$FX_HOME/.local/share/mise/shims/python3"
+chmod 0755 "$FX_HOME/.local/share/mise/shims/python3"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 0 "HOME mise shim python3 deferred cleanly behind real python3"
+rm -rf -- "$FX_HOME/.local"
+
+# (b) Explicit trailing-slash shim dirs + bad python3 candidates (dir, non-exec, symlink loop,
+#     symlinks resolving to mise/vp outside shim dir) ahead of a real PATH dir containing spaces.
+SPACE_BIN="$FX_DIR/bin with spaces"
+mkdir -p -- "$SPACE_BIN"
+cp -a -- "$FX_BIN"/. "$SPACE_BIN/"
+
+SHIM_MISE="$FX_DIR/fake/mise/shims"
+DIR_PY="$FX_DIR/dir-py"
+NOEXEC_PY="$FX_DIR/noexec-py"
+LOOP_PY="$FX_DIR/loop-py"
+OUTSIDE_SHIM="$FX_DIR/outside-shim"
+TARGET_BINS="$FX_DIR/target-bins"
+mkdir -p -- "$SHIM_MISE" "$DIR_PY/python3" "$NOEXEC_PY" "$LOOP_PY" "$OUTSIDE_SHIM" "$TARGET_BINS"
+
+printf '#!/usr/bin/env bash\necho "mise shim ran" >&2\nexit 97\n' > "$SHIM_MISE/python3"
+chmod 0755 "$SHIM_MISE/python3"
+printf '#!/usr/bin/env bash\nexit 96\n' > "$NOEXEC_PY/python3"
+chmod 0644 "$NOEXEC_PY/python3"
+ln -s "$LOOP_PY/loop_b" "$LOOP_PY/python3"
+ln -s "$LOOP_PY/python3" "$LOOP_PY/loop_b"
+printf '#!/usr/bin/env bash\nexit 95\n' > "$TARGET_BINS/mise"
+printf '#!/usr/bin/env bash\nexit 94\n' > "$TARGET_BINS/vp"
+chmod 0755 "$TARGET_BINS/mise" "$TARGET_BINS/vp"
+ln -s "$TARGET_BINS/mise" "$OUTSIDE_SHIM/python3"
+
+run_ci "$FX_HOME" "${SHIM_MISE}/:${DIR_PY}:${NOEXEC_PY}:${LOOP_PY}:${OUTSIDE_SHIM}:${SPACE_BIN}" \
+  "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 0 "non-shim python3 skips trailing-slash shim, dir, non-exec, loop, and mise-target symlink to reach spaced PATH dir"
+
+# Verify vp target basename outside a shim dir is also skipped.
+ln -sf "$TARGET_BINS/vp" "$OUTSIDE_SHIM/python3"
+run_ci "$FX_HOME" "${OUTSIDE_SHIM}:${SPACE_BIN}" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 0 "non-shim python3 skips symlink resolving to vp target"
+
+# (c) Fail closed when ONLY shims/bad candidates or NO python3 exist on PATH.
+NO_PY_BIN="$FX_DIR/no-py-bin"
+mkdir -p -- "$NO_PY_BIN"
+cp -a -- "$FX_BIN"/. "$NO_PY_BIN/"
+rm -f -- "$NO_PY_BIN/python3"
+
+run_ci "$FX_HOME" "${SHIM_MISE}/:${DIR_PY}:${NOEXEC_PY}:${LOOP_PY}:${OUTSIDE_SHIM}:${NO_PY_BIN}" \
+  "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 1 "shim-only / invalid python3 candidates fail closed"
+assert_match "Required non-shim tool not found on PATH: python3" "shim-only python3 msg"
+
+run_ci "$FX_HOME" "$NO_PY_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 1 "missing python3 fails closed"
+assert_match "Required non-shim tool not found on PATH: python3" "missing python3 msg"
+
+# (d) Orphan integration-test guard for autotests=false crates (allows tests/fixtures/*.rs, catches unwired tests/*.rs & symlinked crates).
+mkdir -p -- "$FX_REPO/crates/demo/tests/fixtures"
+cat > "$FX_REPO/crates/demo/Cargo.toml" <<'EOF'
+[package]
+name = "demo"
+version = "0.1.0"
+edition = "2024"
+autotests = false
+
+[[test]]
+name = "integration"
+path = "tests/integration.rs"
+EOF
+printf '#[path = "wired.rs"]\nmod wired;\n' > "$FX_REPO/crates/demo/tests/integration.rs"
+printf '// wired test\n' > "$FX_REPO/crates/demo/tests/wired.rs"
+printf '// helper fixture\n' > "$FX_REPO/crates/demo/tests/fixtures/helper.rs"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+assert_rc 0 "wired autotests=false crate with tests/fixtures helper passes orphan-test guard"
+
+printf '// orphaned test\n' > "$FX_REPO/crates/demo/tests/orphan.rs"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/crates/demo/tests/orphan.rs"
+assert_rc 1 "unwired tests/orphan.rs fails closed in autotests=false crate"
+assert_match "Orphaned integration test entrypoint\\(s\\)" "orphan test msg"
+
+mv "$FX_REPO/crates" "$FX_DIR/real-crates"
+ln -s "$FX_DIR/real-crates" "$FX_REPO/crates"
+run_ci "$FX_HOME" "$FX_BIN" "$FX_REPO" "TMPDIR=$FX_TMP" --
+rm -f -- "$FX_REPO/crates"
+mv "$FX_DIR/real-crates" "$FX_REPO/crates"
+assert_rc 1 "symlinked crates/ directory rejected by orphan-test guard"
+assert_match "Refusing symlinked crates directory" "symlink crates msg"
+rm -rf -- "$FX_REPO/crates"
+
+# (e) EDITBAY_CI_TEST_JOBS early validation fails closed without creating temp dirs (fork-bomb safe via _EDITBAY_CI_TEST_ACTIVE=1).
+JOBS_TMP="$FX_HOME/jobs-tmp"
+mkdir -p -- "$JOBS_TMP"
+for bad_jobs in 0 abc -2 "1+1"; do
+  LAST_RC=0
+  LAST_OUT="$(env -i \
+    "HOME=$FX_HOME" \
+    "PATH=$FX_BIN" \
+    "TMPDIR=$JOBS_TMP" \
+    "EDITBAY_CI_TEST_JOBS=$bad_jobs" \
+    "_EDITBAY_CI_TEST_ACTIVE=1" \
+    "$REAL_BASH" -- "$ROOT/scripts/test-ci-local.sh" 2>&1)" || LAST_RC=$?
+  assert_rc 1 "EDITBAY_CI_TEST_JOBS=$bad_jobs fails closed"
+  assert_match "EDITBAY_CI_TEST_JOBS must be a positive integer" "bad EDITBAY_CI_TEST_JOBS=$bad_jobs msg"
+done
+if [[ -n "$(ls -A -- "$JOBS_TMP")" ]]; then
+  fail "failed EDITBAY_CI_TEST_JOBS validation leaked temp entries in $JOBS_TMP"
+fi
+pass "non-shim python3 discovery, orphan integration-test guard, and EDITBAY_CI_TEST_JOBS validation"
+}
+
+# Run all 11 independent fixture groups in parallel (bounded for OOM-safety).
 MAX_JOBS="${EDITBAY_CI_TEST_JOBS:-}"
 if [[ -z "$MAX_JOBS" ]]; then
   if command -v nproc >/dev/null 2>&1; then
-    MAX_JOBS="$(nproc)"
+    _nproc="$(nproc 2>/dev/null || true)"
+    if [[ "$_nproc" =~ ^[1-9][0-9]*$ ]]; then
+      MAX_JOBS="$_nproc"
+    else
+      MAX_JOBS=4
+    fi
   else
     MAX_JOBS=4
   fi
-  if (( MAX_JOBS > 8 )); then
-    MAX_JOBS=8
-  fi
   if [[ -r /proc/meminfo ]]; then
+    _total_mb="$(awk '$1 == "MemTotal:" { printf "%d\n", int($2 / 1024); exit }' /proc/meminfo)"
     _avail_mb="$(awk '$1 == "MemAvailable:" { printf "%d\n", int($2 / 1024); exit }' /proc/meminfo)"
-    if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && (( _avail_mb < 2560 && MAX_JOBS > 4 )); then
-      MAX_JOBS=4
+    if [[ "$_total_mb" =~ ^[0-9]+$ ]] && (( _total_mb > 0 && _total_mb < 8192 )); then
+      if [[ "$_avail_mb" =~ ^[0-9]+$ ]] && (( _avail_mb > 0 && _avail_mb < 1536 )); then
+        if (( MAX_JOBS > 2 )); then MAX_JOBS=2; fi
+      else
+        if (( MAX_JOBS > 4 )); then MAX_JOBS=4; fi
+      fi
+    else
+      if (( MAX_JOBS > 8 )); then MAX_JOBS=8; fi
     fi
+  elif (( MAX_JOBS > 8 )); then
+    MAX_JOBS=8
   fi
 fi
 
+ALL_GROUPS=(1 2 3 4 5 6 7 8 9 10 11)
+# Launch heaviest groups first (LPT) to minimize tail latency, then report 1..11 in order.
+LAUNCH_ORDER=(7 9 2 6 11 4 8 5 1 3 10)
+(( ${#LAUNCH_ORDER[@]} == ${#ALL_GROUPS[@]} )) || fail "LAUNCH_ORDER and ALL_GROUPS count mismatch"
+
 GROUP_LOGS="$TEST_ROOT/_group_logs"
 mkdir -p -- "$GROUP_LOGS"
-declare -A GROUP_PIDS=()
-# Launch heaviest groups first (LPT) to minimize tail latency, then report 1..10 in order.
-LAUNCH_ORDER=(7 9 2 6 4 8 5 1 3 10)
-running=0
+declare -A GROUP_BY_PID=()
+declare -A GROUP_RCS=()
+
+_reap_one() {
+  (( ${#ACTIVE_PIDS[@]} > 0 )) || return 0
+  local done_pid="" rc=0
+  if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 1) )); then
+    wait -n -p done_pid "${ACTIVE_PIDS[@]}" || rc=$?
+    if [[ -z "$done_pid" || -z "${GROUP_BY_PID[$done_pid]+x}" ]]; then
+      done_pid="${ACTIVE_PIDS[0]}"
+      rc=0
+      wait "$done_pid" || rc=$?
+    fi
+  else
+    done_pid="${ACTIVE_PIDS[0]}"
+    wait "$done_pid" || rc=$?
+  fi
+  local done_group="${GROUP_BY_PID[$done_pid]}"
+  GROUP_RCS["$done_group"]="$rc"
+  unset 'GROUP_BY_PID[$done_pid]'
+  local -a next_active=()
+  local p=""
+  for p in "${ACTIVE_PIDS[@]+"${ACTIVE_PIDS[@]}"}"; do
+    if [[ "$p" != "$done_pid" ]]; then
+      next_active+=("$p")
+    fi
+  done
+  ACTIVE_PIDS=("${next_active[@]+"${next_active[@]}"}")
+}
+
 for g in "${LAUNCH_ORDER[@]}"; do
+  while (( ${#ACTIVE_PIDS[@]} >= MAX_JOBS )); do
+    _reap_one
+  done
+  rm -f -- "$GROUP_LOGS/${g}.ok"
   (
     trap - EXIT INT TERM HUP
+    CLEANUP_DONE=1
+    ACTIVE_PIDS=()
     "group_${g}"
+    : > "$GROUP_LOGS/${g}.ok"
   ) >"$GROUP_LOGS/${g}.out" 2>&1 &
-  GROUP_PIDS["$g"]="$!"
-  running=$((running + 1))
-  if (( running >= MAX_JOBS )); then
-    wait -n 2>/dev/null || wait "${GROUP_PIDS[${LAUNCH_ORDER[0]}]}" || true
-    running=$((running - 1))
-  fi
+  pid=$!
+  GROUP_BY_PID["$pid"]="$g"
+  ACTIVE_PIDS+=("$pid")
+done
+
+while (( ${#ACTIVE_PIDS[@]} > 0 )); do
+  _reap_one
 done
 
 FAILED=0
 PASS_COUNT=0
-for g in 1 2 3 4 5 6 7 8 9 10; do
-  rc=0
-  wait "${GROUP_PIDS[$g]}" || rc=$?
-  cat -- "$GROUP_LOGS/${g}.out"
-  if (( rc != 0 )); then
-    FAILED=1
-  else
+for g in "${ALL_GROUPS[@]}"; do
+  rc="${GROUP_RCS[$g]:-1}"
+  has_ok=0
+  if [[ -f "$GROUP_LOGS/${g}.ok" ]]; then
+    has_ok=1
+  fi
+  if (( rc == 0 && has_ok == 1 )); then
+    cat -- "$GROUP_LOGS/${g}.out"
     PASS_COUNT=$((PASS_COUNT + 1))
+  else
+    if [[ -s "$GROUP_LOGS/${g}.out" ]]; then
+      cat -- "$GROUP_LOGS/${g}.out" >&2
+    fi
+    printf 'FAIL: group_%s failed (exit=%s, ok_sentinel=%d)\n' "$g" "$rc" "$has_ok" >&2
+    FAILED=1
   fi
 done
-if (( FAILED != 0 )); then
+if (( FAILED != 0 || PASS_COUNT != ${#ALL_GROUPS[@]} )); then
   exit 1
 fi
 

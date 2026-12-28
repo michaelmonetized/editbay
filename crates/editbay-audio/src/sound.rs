@@ -251,8 +251,17 @@ impl<P: PcmProvider> SoundRenderer<P> {
             let input = self
                 .pcm
                 .interval(source.source, source.stream, start, length)?;
-            if input.pcm().interval().2 != channels {
+            let (actual_first, actual_frames, actual_channels) = input.pcm().interval();
+            if actual_channels != channels {
                 return Err(Error::Invalid("sound channel routing is undeclared".into()));
+            }
+            if actual_first != start
+                || actual_frames != length as usize
+                || (length as usize).checked_mul(channels) != Some(input.pcm().samples().len())
+            {
+                return Err(Error::Invalid(
+                    "sound source window differs from requested interval".into(),
+                ));
             }
             SourceMix {
                 source: &source.samples,
@@ -453,7 +462,7 @@ impl Point {
     }
     fn weight(&self, relative: i64) -> Option<f64> {
         let distance = (relative as f64 - self.fraction) * self.cutoff;
-        if distance.abs() >= SINC_LOBES {
+        if !distance.is_finite() || distance.abs() >= SINC_LOBES {
             return None;
         }
         let phase = distance / SINC_LOBES;

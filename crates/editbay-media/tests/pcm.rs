@@ -98,7 +98,12 @@ fn original_channels_headroom_intervals_and_delayed_codec_match_native_sequentia
         }
         let edge = cache.interval(source, 0, -16, 32).unwrap();
         assert_eq!(&edge.pcm().samples()[..16 * 6], &[0.; 96]);
+        let stats = cache.stats();
+        assert_eq!(stats.decoder_scratch_bytes, 6 * 65_536 * 4);
+        assert!(stats.decoder_scratch_bytes <= stats.decoder_scratch_limit_bytes);
         cache.verify_sources().unwrap();
+        cache.clear();
+        assert_eq!(cache.stats().decoder_scratch_bytes, 0);
         let source_file = SourceFile::open(&path, &Cancellation::new().unwrap()).unwrap();
         let mut reader =
             NativeAudioReader::open_stream(&source_file, 0, Cancellation::new().unwrap()).unwrap();

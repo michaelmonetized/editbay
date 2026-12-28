@@ -803,7 +803,7 @@ impl BlockHasher {
 
     #[inline]
     fn push_slice(&mut self, data: &[u8]) {
-        if self.len + data.len() <= self.buffer.len() {
+        if data.len() <= self.buffer.len() - self.len {
             self.buffer[self.len..self.len + data.len()].copy_from_slice(data);
             self.len += data.len();
         } else {
@@ -820,7 +820,7 @@ impl BlockHasher {
     #[inline]
     fn push_sample(&mut self, sample: Option<SoundSample>) {
         if let Some(sample) = sample {
-            if self.len + 34 > self.buffer.len() {
+            if self.buffer.len() - self.len < 34 {
                 self.flush();
             }
             let slot = &mut self.buffer[self.len..self.len + 34];
@@ -956,6 +956,94 @@ mod tests {
         assert_eq!(
             block_hash(&"x".repeat(5000), 0, 0, &[]),
             reference_block_hash(&"x".repeat(5000), 0, 0, &[])
+        );
+    }
+
+    #[test]
+    fn block_hasher_handles_exact_4kib_boundaries_and_special_float_bits() {
+        let sample = SoundSample {
+            center: SourcePosition::new(-7, 4).unwrap(),
+            gain: -0.0,
+            reverse: true,
+            step: 1.5,
+        };
+        let encode_sample = |s: Option<SoundSample>, oracle: &mut Sha256| {
+            oracle.update([u8::from(s.is_some())]);
+            if let Some(s) = s {
+                oracle.update(s.center.numerator.to_le_bytes());
+                oracle.update(s.center.denominator.to_le_bytes());
+                oracle.update(s.gain.to_bits().to_le_bytes());
+                oracle.update([u8::from(s.reverse)]);
+                oracle.update(s.step.to_bits().to_le_bytes());
+            }
+        };
+
+        for prefill in [0usize, 4062, 4063, 4095, 4096] {
+            let prefix = vec![0xab; prefill];
+            let exact_buf = vec![0xcd; 4096];
+            let over_buf = vec![0xef; 5000];
+
+            let mut hasher = BlockHasher::new();
+            let mut oracle = Sha256::new();
+
+            hasher.push_slice(&prefix);
+            oracle.update(&prefix);
+            hasher.push_slice(&[]);
+            hasher.push_sample(Some(sample));
+            encode_sample(Some(sample), &mut oracle);
+            hasher.push_sample(None);
+            encode_sample(None, &mut oracle);
+            hasher.push_slice(&[0x5a]);
+            oracle.update([0x5a]);
+            hasher.push_slice(&exact_buf);
+            oracle.update(&exact_buf);
+            hasher.push_slice(&over_buf);
+            oracle.update(&over_buf);
+
+            assert_eq!(
+                hasher.finish(),
+                format!("{:x}", oracle.finalize()),
+                "prefill={prefill}"
+            );
+        }
+
+        // Exact parity + distinctness for -0.0 vs +0.0, subnormals, infinities, and distinct NaNs.
+        let make_plan = |gain: f64, step: f64| {
+            vec![SoundSourcePlan {
+                source: Uuid::from_u128(11),
+                stream: 0,
+                asset: Uuid::from_u128(12),
+                bytes: 42,
+                asset_sha256: "e".repeat(64),
+                stream_sha256: "f".repeat(64),
+                sample_rate: 48_000,
+                samples: vec![Some(SoundSample {
+                    center: SourcePosition::new(1, 2).unwrap(),
+                    gain,
+                    reverse: false,
+                    step,
+                })],
+            }]
+        };
+        let pos_zero = make_plan(0.0, 1.0);
+        let neg_zero = make_plan(-0.0, 1.0);
+        let nan_a = make_plan(f64::from_bits(0x7ff8_0000_0000_0001), f64::INFINITY);
+        let nan_b = make_plan(f64::from_bits(0x7ff8_0000_0000_0002), f64::NEG_INFINITY);
+        let subnormal = make_plan(f64::from_bits(1), f64::MIN_POSITIVE);
+
+        for sources in [&pos_zero, &neg_zero, &nan_a, &nan_b, &subnormal] {
+            assert_eq!(
+                block_hash("special", 0, 1, sources),
+                reference_block_hash("special", 0, 1, sources)
+            );
+        }
+        assert_ne!(
+            block_hash("special", 0, 1, &pos_zero),
+            block_hash("special", 0, 1, &neg_zero)
+        );
+        assert_ne!(
+            block_hash("special", 0, 1, &nan_a),
+            block_hash("special", 0, 1, &nan_b)
         );
     }
 }

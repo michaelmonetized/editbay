@@ -70,11 +70,11 @@ impl Kernels {
         }
     }
 
-    fn slot_count(entry_limit: usize) -> usize {
-        if entry_limit == 0 {
-            0
+    fn slot_count(entry_limit: usize) -> Option<usize> {
+        if entry_limit == 0 || entry_limit > usize::from(EMPTY_SLOT) {
+            None
         } else {
-            (entry_limit * 2).next_power_of_two()
+            entry_limit.checked_mul(2)?.checked_next_power_of_two()
         }
     }
 
@@ -99,20 +99,25 @@ impl Kernels {
     }
 
     fn insert_slot(&mut self, key: Key, entry_index: usize) {
+        let slot_val = u16::try_from(entry_index).expect("kernel entry index exceeds u16");
+        debug_assert_ne!(slot_val, EMPTY_SLOT);
         let mask = self.slots.len() - 1;
         let mut slot = key.hash() & mask;
         while self.slots[slot] != EMPTY_SLOT {
             slot = (slot + 1) & mask;
         }
-        self.slots[slot] = entry_index as u16;
+        self.slots[slot] = slot_val;
     }
 
     fn update_slot(&mut self, key: Key, old_index: usize, new_index: usize) {
+        let slot_val = u16::try_from(new_index).expect("kernel entry index exceeds u16");
+        debug_assert_ne!(slot_val, EMPTY_SLOT);
         let mask = self.slots.len() - 1;
         let mut slot = key.hash() & mask;
         loop {
+            debug_assert_ne!(self.slots[slot], EMPTY_SLOT);
             if usize::from(self.slots[slot]) == old_index {
-                self.slots[slot] = new_index as u16;
+                self.slots[slot] = slot_val;
                 return;
             }
             slot = (slot + 1) & mask;
@@ -123,6 +128,7 @@ impl Kernels {
         let mask = self.slots.len() - 1;
         let mut slot = key.hash() & mask;
         while usize::from(self.slots[slot]) != entry_index {
+            debug_assert_ne!(self.slots[slot], EMPTY_SLOT);
             slot = (slot + 1) & mask;
         }
         // Backward-shift deletion avoids tombstones in linear probing.
@@ -143,11 +149,20 @@ impl Kernels {
     }
 
     pub fn get(&mut self, point: &Point) -> Option<&Kernel> {
+        if !point.fraction.is_finite() || !point.cutoff.is_finite() || point.cutoff <= 0.0 {
+            return None;
+        }
+        let first = point.start.checked_sub(point.origin)?;
+        let end = point.end.checked_sub(point.origin)?;
+        let taps = end
+            .checked_sub(first)
+            .and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n > 0)?;
         let key = Key {
             fraction: point.fraction.to_bits(),
             cutoff: point.cutoff.to_bits(),
-            first: point.start - point.origin,
-            end: point.end - point.origin,
+            first,
+            end,
         };
         self.serial = self.serial.saturating_add(1);
         if let Some(index) = self.lookup(key) {
@@ -156,13 +171,13 @@ impl Kernels {
             return Some(&self.entries[index].kernel);
         }
         self.stats.misses = self.stats.misses.saturating_add(1);
-        let slot_count = Self::slot_count(self.entry_limit);
+        let slot_count = Self::slot_count(self.entry_limit)?;
         let metadata = self
             .entry_limit
             .checked_mul(size_of::<Entry>())?
             .checked_add(slot_count.checked_mul(size_of::<u16>())?)?;
-        let required = point.taps().checked_mul(size_of::<f64>())?;
-        if self.entry_limit == 0 || metadata.checked_add(required)? > self.byte_limit {
+        let required = taps.checked_mul(size_of::<f64>())?;
+        if metadata.checked_add(required)? > self.byte_limit {
             return None;
         }
         if self.entries.capacity() == 0 {
@@ -170,7 +185,12 @@ impl Kernels {
             self.slots = vec![EMPTY_SLOT; slot_count];
         }
         while self.entries.len() == self.entry_limit
-            || self.stats.coefficient_bytes + metadata + required > self.byte_limit
+            || self
+                .stats
+                .coefficient_bytes
+                .checked_add(metadata)
+                .and_then(|b| b.checked_add(required))
+                .is_none_or(|total| total > self.byte_limit)
         {
             let index = self
                 .entries
@@ -190,7 +210,7 @@ impl Kernels {
             self.stats.evictions = self.stats.evictions.saturating_add(1);
         }
         let mut normalization = 0.;
-        let mut weights = Vec::with_capacity(point.taps());
+        let mut weights = Vec::with_capacity(taps);
         let mut first_relative = key.first;
         for relative in key.first..key.end {
             if let Some(weight) = point.weight(relative) {
@@ -309,5 +329,115 @@ mod tests {
         assert_eq!(cache.stats().entries, 0);
         assert_eq!(cache.stats().metadata_bytes, 0);
         assert_eq!(cache.stats().coefficient_bytes, 0);
+    }
+
+    #[test]
+    fn oversized_entry_limits_and_degenerate_points_fail_closed_without_allocation() {
+        assert_eq!(Kernels::slot_count(0), None);
+        assert_eq!(Kernels::slot_count(usize::from(EMPTY_SLOT)), Some(131_072));
+        assert_eq!(Kernels::slot_count(usize::from(EMPTY_SLOT) + 1), None);
+        assert_eq!(Kernels::slot_count(usize::MAX), None);
+
+        let valid = sample(0, 0.25, 0.95);
+        for entry_limit in [usize::from(EMPTY_SLOT) + 1, usize::MAX] {
+            let mut cache = Kernels::new(usize::MAX, entry_limit);
+            assert!(cache.get(&valid).is_none());
+            assert_eq!(cache.stats().entries, 0);
+            assert_eq!(cache.stats().metadata_bytes, 0);
+            assert_eq!(cache.stats().coefficient_bytes, 0);
+        }
+
+        let degenerate = [
+            Point {
+                fraction: f64::NAN,
+                ..valid
+            },
+            Point {
+                fraction: f64::INFINITY,
+                ..valid
+            },
+            Point {
+                cutoff: f64::NAN,
+                ..valid
+            },
+            Point {
+                cutoff: 0.0,
+                ..valid
+            },
+            Point {
+                cutoff: -0.5,
+                ..valid
+            },
+            Point {
+                cutoff: f64::INFINITY,
+                ..valid
+            },
+            Point {
+                start: 10,
+                end: 10,
+                ..valid
+            },
+            Point {
+                start: 11,
+                end: 10,
+                ..valid
+            },
+            Point {
+                origin: i64::MAX,
+                start: -2,
+                end: 1,
+                ..valid
+            },
+            Point {
+                origin: i64::MIN,
+                start: -1,
+                end: 1,
+                ..valid
+            },
+            Point {
+                origin: 0,
+                start: i64::MIN,
+                end: i64::MAX,
+                ..valid
+            },
+        ];
+        let mut cache = Kernels::new(512 * 1024, 8);
+        for bad in degenerate {
+            assert!(cache.get(&bad).is_none());
+            assert_eq!(cache.stats().hits, 0);
+            assert_eq!(cache.stats().misses, 0);
+            assert_eq!(cache.stats().entries, 0);
+            assert_eq!(cache.stats().metadata_bytes, 0);
+        }
+    }
+
+    #[test]
+    fn byte_limit_boundary_and_usize_max_budget_evict_cleanly() {
+        let p1 = sample(0, 0.25, 0.95);
+        let p2 = sample(0, 0.5, 0.95);
+        let slot_count = Kernels::slot_count(4).unwrap();
+        let metadata = 4 * size_of::<Entry>() + slot_count * size_of::<u16>();
+        let single_coeff = p1.taps() * size_of::<f64>();
+        let exact_one_entry_limit = metadata + single_coeff;
+
+        let mut bounded = Kernels::new(exact_one_entry_limit, 4);
+        assert!(bounded.get(&p1).is_some());
+        assert_eq!(bounded.stats().entries, 1);
+        assert!(bounded.get(&p2).is_some());
+        assert_eq!(bounded.stats().entries, 1);
+        assert_eq!(bounded.stats().evictions, 1);
+        assert!(
+            bounded.stats().metadata_bytes + bounded.stats().coefficient_bytes
+                <= exact_one_entry_limit
+        );
+
+        let mut max_budget = Kernels::new(usize::MAX, 2);
+        for phase in 0..8 {
+            let p = sample(phase, (phase as f64 + 0.25) / 8.0, 0.95);
+            let norm = max_budget.get(&p).unwrap().normalization.to_bits();
+            assert_eq!(norm, max_budget.get(&p).unwrap().normalization.to_bits());
+            assert!(max_budget.stats().entries <= 2);
+        }
+        assert_eq!(max_budget.stats().evictions, 6);
     }
 }

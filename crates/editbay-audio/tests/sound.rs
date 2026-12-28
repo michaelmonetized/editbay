@@ -532,3 +532,245 @@ fn source_preparation_covers_future_reverse_cuts_without_decoding_during_render(
     assert_eq!(limited.pcm_stats().sources, 0);
     assert_eq!(limited.pcm_stats().stores, 0);
 }
+
+fn fixture_layout(path: &Path, layout: &str) -> Project {
+    let expression = match layout {
+        "mono" => "aevalsrc=0.85*sin(2*PI*440*t):s=48000:d=0.4:c=mono",
+        "stereo" => "aevalsrc=0.85*sin(2*PI*440*t)|0.65*cos(2*PI*701*t):s=48000:d=0.4:c=stereo",
+        "5.1" => {
+            "aevalsrc=0.85*sin(2*PI*137*t)|0.65*cos(2*PI*263*t)|0.35*sin(2*PI*701*t)|0.15*cos(2*PI*67*t)|0.3*sin(2*PI*997*t)|0.4*cos(2*PI*1103*t):s=48000:d=0.4:c=5.1"
+        }
+        _ => panic!("unexpected layout {layout}"),
+    };
+    let result = Command::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            expression,
+            "-c:a",
+            "pcm_f32le",
+        ])
+        .arg(path)
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let cancel = Cancellation::new().unwrap();
+    let ingested = SourceFile::open(path, &cancel)
+        .unwrap()
+        .ingest(format!("Float {layout}"), &[0], cancel, |_, _| {})
+        .unwrap();
+    let mut p = Project::new("Channel mix parity").unwrap();
+    let source = ingested.source.id;
+    p.assets.push(ingested.asset);
+    p.sources.push(ingested.source);
+    p.compositions.push(Composition {
+        id: id(30),
+        name: "Sound".into(),
+        width: 16,
+        height: 16,
+        frame_rate: FrameRate::new(24, 1).unwrap(),
+        duration: 9,
+        tracks: vec![Track {
+            id: id(40),
+            name: "Audio".into(),
+            kind: TrackKind::Audio,
+            enabled: true,
+            clips: vec![Clip {
+                id: id(41),
+                name: "Natural sound".into(),
+                range: FrameRange { start: 0, end: 9 },
+                source: ClipSource::Media { source, stream: 0 },
+                time_map: TimeMap {
+                    source_denominator: 1,
+                    points: vec![
+                        TimePoint {
+                            frame: 0,
+                            source_tick: 0,
+                        },
+                        TimePoint {
+                            frame: 9,
+                            source_tick: 18000,
+                        },
+                    ],
+                },
+                linked: None,
+            }],
+        }],
+        nodes: vec![TimedNode {
+            id: id(50),
+            range: FrameRange { start: 0, end: 9 },
+            operation: NodeOperation::Source { clip: id(41) },
+            animation: vec![],
+        }],
+        picture: None,
+        audio: Some(id(50)),
+    });
+    p
+}
+
+#[test]
+fn specialized_mono_stereo_and_multichannel_mix_paths_match_uncached_bits_and_reuse_scratch() {
+    let dir = tempfile::tempdir().unwrap();
+    for (layout, expected_channels) in [("mono", 1usize), ("stereo", 2), ("5.1", 6)] {
+        let project = fixture_layout(&dir.path().join(format!("{layout}.wav")), layout);
+        for rate in [44100u32, 24000] {
+            let (a, mut cached) = renderer(project.clone(), rate, SoundRenderBudget::default());
+            let (b, mut uncached) = renderer(
+                project.clone(),
+                rate,
+                SoundRenderBudget {
+                    kernel_bytes: 0,
+                    ..SoundRenderBudget::default()
+                },
+            );
+            let tiny = SoundRenderBudget {
+                kernel_entries: 2,
+                kernel_bytes: 8192,
+                ..SoundRenderBudget::default()
+            };
+            let (c, mut evicted) = renderer(project.clone(), rate, tiny);
+
+            // Exercise larger -> smaller -> larger block sizes to verify mix_scratch reuse
+            // never leaks stale tail samples across blocks.
+            for (first, frames) in [(512u64, 512u32), (1024, 128), (512, 512)] {
+                let expected = uncached.render(&b.prepare(first, frames).unwrap()).unwrap();
+                let actual = cached.render(&a.prepare(first, frames).unwrap()).unwrap();
+                let limited = evicted.render(&c.prepare(first, frames).unwrap()).unwrap();
+                assert_eq!(
+                    actual.sound().samples().len(),
+                    frames as usize * expected_channels
+                );
+                for (i, sample) in expected.sound().samples().iter().enumerate() {
+                    assert_eq!(
+                        sample.to_bits(),
+                        actual.sound().samples()[i].to_bits(),
+                        "{layout} {rate} {first}/{frames} sample {i}"
+                    );
+                    assert_eq!(
+                        sample.to_bits(),
+                        limited.sound().samples()[i].to_bits(),
+                        "evicted {layout} {rate} {first}/{frames} sample {i}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Error recovery: a rejected render (live_bytes pin exhaustion) must not poison
+    // mix_scratch or kernels on a subsequent valid render.
+    let project = fixture_layout(&dir.path().join("recovery.wav"), "mono");
+    let (s, mut r) = renderer(
+        project.clone(),
+        44100,
+        SoundRenderBudget {
+            live_bytes: 2048,
+            ..SoundRenderBudget::default()
+        },
+    );
+    let (ref_s, mut ref_r) = renderer(project, 44100, SoundRenderBudget::default());
+    let held = r.render(&s.prepare(256, 512).unwrap()).unwrap();
+    assert!(r.render(&s.prepare(512, 128).unwrap()).is_err());
+    drop(held);
+    let recovered = r.render(&s.prepare(512, 128).unwrap()).unwrap();
+    let expected = ref_r.render(&ref_s.prepare(512, 128).unwrap()).unwrap();
+    assert!(
+        recovered
+            .sound()
+            .samples()
+            .iter()
+            .zip(expected.sound().samples())
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+    );
+}
+
+#[test]
+fn renderer_rejects_mismatched_provider_interval_without_panicking() {
+    use editbay_media::{NativePcmCache, PcmPreparation, PcmProvider, PcmResult, PcmStats};
+
+    struct ShiftedProvider(NativePcmCache);
+    impl PcmProvider for ShiftedProvider {
+        fn budget(&self) -> PcmBudget {
+            self.0.budget()
+        }
+        fn cancellation(&self) -> &Cancellation {
+            self.0.cancellation()
+        }
+        fn snapshot(&self) -> &Arc<EvaluationSnapshot> {
+            self.0.snapshot()
+        }
+        fn prepare_interval(
+            &mut self,
+            source: Uuid,
+            stream: u32,
+            first: i64,
+            frames: u32,
+        ) -> editbay_media::Result<PcmPreparation> {
+            self.0.prepare_interval(source, stream, first, frames)
+        }
+        fn interval(
+            &mut self,
+            source: Uuid,
+            stream: u32,
+            first: i64,
+            frames: u32,
+        ) -> editbay_media::Result<PcmResult> {
+            self.0
+                .interval(source, stream, first + 1, frames.saturating_sub(1).max(1))
+        }
+        fn validate_result(&mut self, result: &PcmResult) -> editbay_media::Result<()> {
+            self.0.validate_result(result)
+        }
+        fn check_sources(&mut self) -> editbay_media::Result<()> {
+            self.0.check_sources()
+        }
+        fn verify_sources(&mut self) -> editbay_media::Result<()> {
+            self.0.verify_sources()
+        }
+        fn stats(&self) -> PcmStats {
+            self.0.stats()
+        }
+        fn clear(&mut self) {
+            self.0.clear()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let project = fixture_layout(&dir.path().join("shifted.wav"), "stereo");
+    let snapshot = Arc::new(
+        SoundSnapshot::at_output_rate(
+            Arc::new(EvaluationSnapshot::new(Arc::new(project)).unwrap()),
+            id(30),
+            44100,
+            SoundBudget::default(),
+        )
+        .unwrap(),
+    );
+    let inner = NativePcmCache::new(
+        snapshot.evaluation().clone(),
+        PcmBudget::default(),
+        Cancellation::new().unwrap(),
+    )
+    .unwrap();
+    let mut renderer = SoundRenderer::with_provider(
+        snapshot.clone(),
+        ShiftedProvider(inner),
+        SoundRenderBudget::default(),
+    )
+    .unwrap();
+    let plan = snapshot.prepare(256, 64).unwrap();
+    let err = renderer
+        .render(&plan)
+        .err()
+        .expect("interval mismatch must fail");
+    assert!(
+        err.to_string().contains("requested interval"),
+        "unexpected error: {err}"
+    );
+}

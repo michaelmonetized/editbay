@@ -523,7 +523,7 @@ impl SourceFile {
                         if end.is_some_and(|previous| previous != first) {
                             return Err(Error::Invalid("audio presentation has a gap or overlap; repair its interpretation before ingest".into()));
                         }
-                        let frames = block.samples.len() / reader.info.channels as usize;
+                        let frames = block.samples.len() / reader.channels();
                         end = Some(add_tick(first, frames as u64)?);
                         count = count
                             .checked_add(frames as u64)
@@ -810,6 +810,8 @@ pub struct NativeAudioReader {
     inner: ffi::Reader,
     pub info: MediaInfo,
     pub time_base: TimeBase,
+    channels: usize,
+    tolerance: u64,
     next_sample: Option<i64>,
     presentation_start: Option<i64>,
     presentation_end: Option<i64>,
@@ -824,10 +826,24 @@ impl NativeAudioReader {
         let (inner, info) =
             ffi::Reader::from_file(source.file(), source.path(), Some(stream), 2, cancel)?;
         let time_base = time_base(inner.stream.base_num, inner.stream.base_den)?;
+        let channels = usize::try_from(info.channels)
+            .ok()
+            .filter(|&c| (1..=64).contains(&c))
+            .ok_or_else(|| Error::Invalid("native audio channel count is invalid".into()))?;
+        let rate = u32::try_from(info.sample_rate)
+            .ok()
+            .filter(|&r| (1..=768_000).contains(&r))
+            .ok_or_else(|| Error::Invalid("native audio sample rate is invalid".into()))?;
         let sample_rate = FrameRate {
-            numerator: info.sample_rate as u32,
+            numerator: rate,
             denominator: 1,
         };
+        let tolerance = u64::try_from(
+            (u128::from(time_base.numerator) * u128::from(rate))
+                .div_ceil(u128::from(time_base.denominator) * 2)
+                .max(1),
+        )
+        .map_err(|_| Error::Invalid("audio timestamp tolerance overflow".into()))?;
         let presentation_start = known(inner.stream.start_tick)
             .map(|tick| {
                 time_base.boundary(
@@ -843,9 +859,8 @@ impl NativeAudioReader {
             .zip(positive(inner.stream.duration_ticks))
             .map(|(start, duration)| {
                 let tick = add_tick(start, duration)?;
-                let numerator = i128::from(tick)
-                    * i128::from(time_base.numerator)
-                    * i128::from(info.sample_rate);
+                let numerator =
+                    i128::from(tick) * i128::from(time_base.numerator) * i128::from(rate);
                 let denominator = i128::from(time_base.denominator);
                 i64::try_from(-(-numerator).div_euclid(denominator))
                     .map_err(|_| Error::Invalid("audio presentation end overflow".into()))
@@ -855,11 +870,17 @@ impl NativeAudioReader {
             inner,
             info,
             time_base,
+            channels,
+            tolerance,
             next_sample: None,
             presentation_start,
             presentation_end,
             scratch: Vec::new(),
         })
+    }
+
+    pub(crate) fn channels(&self) -> usize {
+        self.channels
     }
 
     pub(crate) fn scratch_bytes(&self) -> usize {
@@ -869,17 +890,18 @@ impl NativeAudioReader {
     /// Decode one bounded source sound block into the reader's reusable scratch buffer.
     /// Avoids allocating per-block output storage for callers that consume samples in place.
     pub(crate) fn next_block_borrowed(&mut self) -> Result<Option<BorrowedAudioBlock<'_>>> {
-        let capacity = self.info.channels as usize * 65_536;
+        let capacity = self.channels * 65_536;
         if self.scratch.len() != capacity {
             self.scratch = vec![0.; capacity];
         }
+        let max_bytes = std::mem::size_of_val(self.scratch.as_slice());
+        let stride = 4 * self.channels;
         loop {
             let (bytes, frame) = self.inner.next_audio(&mut self.scratch)?;
             if bytes == 0 {
                 return Ok(None);
             }
-            let stride = 4 * self.info.channels as usize;
-            if !bytes.is_multiple_of(stride) {
+            if bytes > max_bytes || !bytes.is_multiple_of(stride) {
                 return Err(Error::Invalid("unaligned native sound block".into()));
             }
             let sample_len = bytes / 4;
@@ -887,11 +909,8 @@ impl NativeAudioReader {
                 return Err(Error::Invalid("nonfinite source sound samples".into()));
             }
             let raw = known(frame.sample_start);
-            let tolerance = (u64::from(self.time_base.numerator) * self.info.sample_rate as u64)
-                .div_ceil(u64::from(self.time_base.denominator) * 2)
-                .max(1);
             let first_sample = match (raw, self.next_sample) {
-                (Some(actual), Some(expected)) if actual.abs_diff(expected) <= tolerance => {
+                (Some(actual), Some(expected)) if actual.abs_diff(expected) <= self.tolerance => {
                     Some(expected)
                 }
                 (Some(actual), _) => Some(actual),
@@ -911,13 +930,21 @@ impl NativeAudioReader {
                     continue;
                 }
                 let lead = usize::try_from(i128::from(keep_start) - i128::from(first))
-                    .map_err(|_| Error::Invalid("audio preroll overflow".into()))?
-                    * self.info.channels as usize;
+                    .ok()
+                    .and_then(|frames| frames.checked_mul(self.channels))
+                    .ok_or_else(|| Error::Invalid("audio preroll overflow".into()))?;
                 let length = usize::try_from(i128::from(keep_end) - i128::from(keep_start))
-                    .map_err(|_| Error::Invalid("audio presentation length overflow".into()))?
-                    * self.info.channels as usize;
+                    .ok()
+                    .and_then(|frames| frames.checked_mul(self.channels))
+                    .ok_or_else(|| Error::Invalid("audio presentation length overflow".into()))?;
+                let range_end = lead
+                    .checked_add(length)
+                    .filter(|&end_idx| end_idx <= sample_len)
+                    .ok_or_else(|| {
+                        Error::Invalid("audio presentation range exceeds decoded block".into())
+                    })?;
                 first_sample = Some(keep_start);
-                lead..lead + length
+                lead..range_end
             } else {
                 0..sample_len
             };

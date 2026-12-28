@@ -636,8 +636,13 @@ fn update_f32_le(digest: &mut Sha256, samples: &[f32]) {
     let mut buffer = [0u8; 4096];
     for chunk in samples.chunks(buffer.len() / 4) {
         let byte_len = chunk.len() * 4;
-        for (slot, sample) in buffer[..byte_len].chunks_exact_mut(4).zip(chunk) {
-            slot.copy_from_slice(&sample.to_le_bytes());
+        for (slot, sample) in buffer[..byte_len]
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(chunk)
+        {
+            *slot = sample.to_le_bytes();
         }
         digest.update(&buffer[..byte_len]);
     }
@@ -660,5 +665,57 @@ mod tests {
             update_f32_le(&mut batched, &samples);
             assert_eq!(batched.finalize(), per_sample.finalize(), "len={len}");
         }
+
+        // Multi-call streaming across odd chunk boundaries matches both single-call and per-sample.
+        let chunk_lens = [0usize, 1, 1023, 0, 1024, 1025, 2048, 7];
+        let total: usize = chunk_lens.iter().sum();
+        let all: Vec<f32> = (0..total)
+            .map(|i| ((i as f32) * 0.003_141_5).cos())
+            .collect();
+        let mut streamed = Sha256::new();
+        let mut offset = 0usize;
+        for &n in &chunk_lens {
+            update_f32_le(&mut streamed, &all[offset..offset + n]);
+            offset += n;
+        }
+        let mut single = Sha256::new();
+        update_f32_le(&mut single, &all);
+        let mut per_sample = Sha256::new();
+        for &s in &all {
+            per_sample.update(s.to_le_bytes());
+        }
+        let streamed_digest = streamed.finalize();
+        assert_eq!(streamed_digest, single.finalize());
+        assert_eq!(streamed_digest, per_sample.finalize());
+
+        // Exact bit-for-bit parity and distinctness for -0.0/+0.0, subnormals, infinities, and NaN payloads.
+        let special = [
+            0.0f32,
+            -0.0f32,
+            f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::from_bits(0x7fc0_0001),
+            f32::from_bits(0x7fc0_0002),
+        ];
+        let mut sp_batched = Sha256::new();
+        update_f32_le(&mut sp_batched, &special);
+        let mut sp_ref = Sha256::new();
+        for &s in &special {
+            sp_ref.update(s.to_le_bytes());
+        }
+        assert_eq!(sp_batched.finalize(), sp_ref.finalize());
+
+        let hash_one = |v: f32| {
+            let mut d = Sha256::new();
+            update_f32_le(&mut d, &[v]);
+            d.finalize()
+        };
+        assert_ne!(hash_one(0.0), hash_one(-0.0));
+        assert_ne!(
+            hash_one(f32::from_bits(0x7fc0_0001)),
+            hash_one(f32::from_bits(0x7fc0_0002))
+        );
     }
 }
