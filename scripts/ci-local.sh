@@ -10,18 +10,60 @@
 # Standalone invocation should serialize heavy Rust builds externally (do NOT
 # self-lock inside this script, or run-ci.sh would deadlock):
 #   flock -o -w 600 /tmp/fleet-ci-heavy.lock nice -n 10 bash scripts/ci-local.sh
-set -euo pipefail
+# Scrub any inherited exported shell functions (BASH_FUNC_*) and hostile shell
+# options BEFORE enabling strict mode or invoking builtins/binaries so callers
+# cannot shadow set, unset, builtin, command, compgen, read, shopt, export, exec,
+# env, find, bash, git, python3, cargo, or gitleaks — even under simultaneous
+# shadowing, TMOUT, hostile SHELLOPTS/BASHOPTS, or POSIXLY_CORRECT smuggling.
+POSIXLY_CORRECT=1
+unset -f -- unset builtin command compgen read set true shopt export exec 2>/dev/null || :
+set +o posix +o allexport +o noclobber +o noglob +o keyword +o xtrace +o verbose +o monitor +o errtrace +o functrace +o physical +o histexpand
+builtin export -n -- SHELLOPTS BASHOPTS 2>/dev/null || builtin true
+builtin unset -v -- POSIXLY_CORRECT TMOUT BASH_COMPAT PS4
+if [[ -n "${BASH_XTRACEFD+x}" ]]; then
+  _editbay_ci_fd0="" _editbay_ci_fd1="" _editbay_ci_fd2=""
+  if { builtin true 9<&0; } 2>/dev/null; then exec {_editbay_ci_fd0}<&0; fi
+  if { builtin true 9>&1; } 2>/dev/null; then exec {_editbay_ci_fd1}>&1; fi
+  if { builtin true 9>&2; }; then exec {_editbay_ci_fd2}>&2; fi
+  builtin unset -v -- BASH_XTRACEFD
+  if [[ -n "$_editbay_ci_fd0" ]]; then exec 0<&"$_editbay_ci_fd0" {_editbay_ci_fd0}<&-; fi
+  if [[ -n "$_editbay_ci_fd1" ]]; then exec 1>&"$_editbay_ci_fd1" {_editbay_ci_fd1}>&-; fi
+  if [[ -n "$_editbay_ci_fd2" ]]; then exec 2>&"$_editbay_ci_fd2" {_editbay_ci_fd2}>&-; fi
+  builtin unset -v -- _editbay_ci_fd0 _editbay_ci_fd1 _editbay_ci_fd2
+fi
+builtin shopt -u inherit_errexit nocasematch nocaseglob nullglob failglob dotglob extglob globstar localvar_inherit localvar_unset lastpipe xpg_echo expand_aliases execfail extdebug varredir_close 2>/dev/null || builtin true
+while IFS= builtin read -r _editbay_ci_fn; do
+  if [[ -n "$_editbay_ci_fn" ]]; then
+    builtin unset -f -- "$_editbay_ci_fn"
+  fi
+done < <(builtin compgen -A function || builtin true)
+builtin unset -v -- _editbay_ci_fn
+IFS=$' \t\n'
+builtin set -euo pipefail
+_editbay_ci_env_bin="env"
+if [[ -x /usr/bin/env ]]; then
+  _editbay_ci_env_bin="/usr/bin/env"
+fi
+while IFS= builtin read -r -d '' _editbay_ci_env; do
+  if [[ "${_editbay_ci_env%%=*}" == BASH_FUNC_* ]]; then
+    builtin printf 'ERROR [ci-local]: refusing residual BASH_FUNC_* environment variable: %s\n' "${_editbay_ci_env%%=*}" >&2
+    builtin exit 1
+  fi
+done < <("$_editbay_ci_env_bin" -0)
+builtin wait "$!"
+builtin unset -v -- _editbay_ci_env _editbay_ci_env_bin
 
-unset CDPATH BASH_ENV ENV \
+builtin unset -v -- CDPATH BASH_ENV ENV GLOBIGNORE FUNCNEST \
+  TAR_OPTIONS UNZIP UNZIPOPT GZIP BZIP BZIP2 XZ_OPT XZ_DEFAULTS \
   DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS \
   HYPRLAND_INSTANCE_SIGNATURE SWAYSOCK
 
 # Dynamically scrub ambient GIT_*, GITLEAKS_*, PYTHON*, and EDITBAY_* overrides
 # so builds, tests, and secret scans never inherit stale host state.
 for _ci_var in "${!GIT_@}" "${!GITLEAKS_@}" "${!PYTHON@}" "${!EDITBAY_@}"; do
-  unset "$_ci_var"
+  builtin unset -v -- "$_ci_var"
 done
-unset _ci_var
+builtin unset -v -- _ci_var
 
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -104,6 +146,7 @@ bootstrap_path() {
   if [[ -n "$home_clean" \
     && "$home_clean" == /* \
     && "$home_clean" != "/" \
+    && "$home_clean" != *:* \
     && "$home_clean" != *$'\n'* \
     && "$home_clean" != *$'\r'* \
     && "/$home_clean/" != *"/../"* \
@@ -171,6 +214,10 @@ mem_field_mb() {
     printf '0\n'
   fi
 }
+
+# Sanitize PATH (drop relative/CWD entries, defer shims, guard colon-HOME) before
+# invoking any external binary such as cat (in usage) or awk (in mem_field_mb).
+bootstrap_path
 
 # Parse CLI args before validating ambient env vars so --help always exits 0.
 CLI_STRICT=0
@@ -277,8 +324,6 @@ trap cleanup EXIT
 trap 'on_signal 130' INT
 trap 'on_signal 143' TERM
 trap 'on_signal 129' HUP
-
-bootstrap_path
 
 resolve_python3() {
   local -a dirs=()
