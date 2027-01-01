@@ -61,6 +61,7 @@ while IFS= builtin read -r _fleet_ci_fn; do
 done < <(builtin compgen -A function || builtin true)
 builtin wait "$!" 2>/dev/null || builtin true
 builtin unset -v -- _fleet_ci_fn
+builtin export -n -- IFS 2>/dev/null || builtin true
 IFS=$' \t\n'
 builtin set -euo pipefail
 _fleet_ci_env_bin=""
@@ -100,10 +101,11 @@ builtin unset -v -- CDPATH BASH_ENV ENV GLOBIGNORE FUNCNEST EXECIGNORE BASH_COMP
   cargo_lock_args clippy_tail stages_run \
   SCRIPT_SOURCE INVOKED_SCRIPT SCRIPT_PARENT INVOKED_PARENT SCRIPT_DIR INVOKED_DIR SCRIPT_REPO_DIR \
   CANON_HOME REPO_DIR tmp_canon cache_canon cache_dir use_caller_tmp \
-  _paths_out _paths_rest _mk_dir _py_rc IN_GIT_REPO \
+  _paths_out _paths_rest _mk_dir _mk_rc _mk_canon _py_rc IN_GIT_REPO \
   READLINK_BIN PYTHON3_BIN ENV_BIN FIND_BIN MKTEMP_BIN DIRNAME_BIN STAT_BIN stat_bin \
   BASH_BIN GIT_BIN GITLEAKS_BIN CARGO_BIN \
   _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2 _fleet_ci_fd2_closed \
+  _fleet_ci_fn _fleet_ci_env _fleet_ci_env_bin \
   _editbay_ci_fd0 _editbay_ci_fd1 _editbay_ci_fd2
 
 # Dynamically scrub ambient GIT_*, GITLEAKS_*, PYTHON*, EDITBAY_*, CLIPPY_*,
@@ -586,30 +588,42 @@ MKTEMP_BIN="$(resolve_nonshim mktemp)" || die "Required tool not found on PATH: 
 DIRNAME_BIN="$(resolve_nonshim dirname)" || die "Required tool not found on PATH: dirname"
 STAT_BIN="$(resolve_nonshim stat || true)"
 
-# Validate directory paths via Python (trailing-slash, lstat('/sym/.'), newline,
-# writability, and ancestor-symlink safe; uses direct os.write on stderr so
-# Bash 5.3 $(...) O_RDONLY FD 2 never triggers CPython exit 120).
+# Validate directory paths via Python (trailing-slash, lstat('/sym/.'), '..'
+# symlink-traversal, newline, writability, and ancestor-symlink safe; uses direct
+# os.write(2, ...) + warnings.showwarning direct-FD-2 hook so 2>&- (EBADF) or
+# broken-pipe (EPIPE) stderr never triggers CPython exit 120).
 validate_dir_py() {
   local mode="$1" raw="$2" label="$3"
   "$PYTHON3_BIN" -I -B - "$mode" "$raw" "$label" <<'PY'
 import os
 import stat
 import sys
+import warnings
 
 
 def err_write(msg):
-    if sys.stderr is None:
-        return
     try:
-        fd = sys.stderr.fileno()
         view = memoryview(msg.encode("utf-8", "replace"))
         while view:
-            n = os.write(fd, view)
+            n = os.write(2, view)
             if n <= 0:
                 break
             view = view[n:]
-    except (OSError, ValueError, AttributeError):
+    except OSError:
         pass
+
+
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
 
 
 def fail(msg):
@@ -672,10 +686,19 @@ elif mode in ("absdir", "dir"):
         if os.path.isabs(trimmed):
             if "." in parts:
                 fail(f"refusing '.' component in {label}: {raw}")
+            if ".." in parts:
+                fail(f"refusing '..' component in {label}: {raw}")
         elif trimmed != ".":
             check_parts = parts[1:] if parts and parts[0] == "." else parts
             if "." in check_parts:
                 fail(f"refusing '.' component in {label}: {raw}")
+            seen_non_dotdot = False
+            for part in check_parts:
+                if part == "..":
+                    if seen_non_dotdot:
+                        fail(f"refusing '..' component in {label}: {raw}")
+                else:
+                    seen_non_dotdot = True
     try:
         st = os.lstat(trimmed)
     except OSError as exc:
@@ -711,23 +734,34 @@ validate_startup_paths_py() {
 import os
 import stat
 import sys
+import warnings
 
 raw_home, script_parent, invoked_parent, raw_fleet_repo, raw_active_repo, raw_tmpdir = sys.argv[1:7]
 
 
 def err_write(msg):
-    if sys.stderr is None:
-        return
     try:
-        fd = sys.stderr.fileno()
         view = memoryview(msg.encode("utf-8", "replace"))
         while view:
-            n = os.write(fd, view)
+            n = os.write(2, view)
             if n <= 0:
                 break
             view = view[n:]
-    except (OSError, ValueError, AttributeError):
+    except OSError:
         pass
+
+
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
 
 
 def die(msg):
@@ -789,10 +823,19 @@ def check_dir(mode, raw, label):
         if os.path.isabs(trimmed):
             if "." in parts:
                 die(f"refusing '.' component in {label}: {raw}")
+            if ".." in parts:
+                die(f"refusing '..' component in {label}: {raw}")
         elif trimmed != ".":
             check_parts = parts[1:] if parts and parts[0] == "." else parts
             if "." in check_parts:
                 die(f"refusing '.' component in {label}: {raw}")
+            seen_non_dotdot = False
+            for part in check_parts:
+                if part == "..":
+                    if seen_non_dotdot:
+                        die(f"refusing '..' component in {label}: {raw}")
+                else:
+                    seen_non_dotdot = True
     try:
         st = os.lstat(trimmed)
     except OSError as exc:
@@ -928,23 +971,29 @@ if (( use_caller_tmp == 0 )); then
   fi
   old_umask="$(umask)"
   umask 077
-  _mk_dir="$("$MKTEMP_BIN" -d -- "$cache_canon/editbay-ci.XXXXXX")"
+  _mk_rc=0
+  _mk_dir="$("$MKTEMP_BIN" -d -- "$cache_canon/editbay-ci.XXXXXX")" || _mk_rc=$?
   umask "$old_umask"
-  if [[ -z "$_mk_dir" \
+  if (( _mk_rc != 0 )) \
+    || [[ -z "$_mk_dir" \
     || "$_mk_dir" == *$'\n'* \
     || "$_mk_dir" == *$'\r'* \
-    || "$_mk_dir" != "$cache_canon/editbay-ci."* \
+    || "$_mk_dir" != "$cache_canon/editbay-ci."?* \
     || "${_mk_dir#"$cache_canon/"}" == */* \
     || "$_mk_dir" == "/" \
     || ! -d "$_mk_dir" \
     || -L "$_mk_dir" ]]; then
     die "Failed to create private temporary directory"
   fi
-  if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* ]]; then
-    die "Refusing TMPDIR inside repository directory: $_mk_dir (repo: $REPO_DIR)"
+  _py_rc=0
+  _mk_canon="$(validate_dir_py tmpdir "$_mk_dir" "temporary directory")" || _py_rc=$?
+  (( _py_rc == 0 )) || exit "$_py_rc"
+  [[ "$_mk_canon" == "$_mk_dir" ]] || die "Failed to validate private temporary directory: $_mk_dir"
+  if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* || "$REPO_DIR" == "$_mk_dir/"* ]]; then
+    die "Refusing TMPDIR overlapping repository directory: $_mk_dir (repo: $REPO_DIR)"
   fi
   CI_TMPDIR="$_mk_dir"
-  builtin unset -v -- _mk_dir
+  builtin unset -v -- _mk_dir _mk_rc _mk_canon _py_rc
   BASE_TMPDIR="$CI_TMPDIR"
 fi
 if [[ "$BASE_TMPDIR" == "$REPO_DIR" || "$BASE_TMPDIR" == "$REPO_DIR/"* ]]; then
@@ -953,11 +1002,13 @@ fi
 
 old_umask="$(umask)"
 umask 077
-_mk_dir="$("$MKTEMP_BIN" -d -- "$BASE_TMPDIR/editbay-work.XXXXXX")"
-if [[ -z "$_mk_dir" \
+_mk_rc=0
+_mk_dir="$("$MKTEMP_BIN" -d -- "$BASE_TMPDIR/editbay-work.XXXXXX")" || _mk_rc=$?
+if (( _mk_rc != 0 )) \
+  || [[ -z "$_mk_dir" \
   || "$_mk_dir" == *$'\n'* \
   || "$_mk_dir" == *$'\r'* \
-  || "$_mk_dir" != "$BASE_TMPDIR/editbay-work."* \
+  || "$_mk_dir" != "$BASE_TMPDIR/editbay-work."?* \
   || "${_mk_dir#"$BASE_TMPDIR/"}" == */* \
   || "$_mk_dir" == "/" \
   || ! -d "$_mk_dir" \
@@ -965,12 +1016,22 @@ if [[ -z "$_mk_dir" \
   umask "$old_umask"
   die "Failed to create private work directory"
 fi
-if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* ]]; then
+_py_rc=0
+_mk_canon="$(validate_dir_py tmpdir "$_mk_dir" "CI work directory")" || _py_rc=$?
+if (( _py_rc != 0 )); then
   umask "$old_umask"
-  die "Refusing CI work directory inside repository directory: $_mk_dir (repo: $REPO_DIR)"
+  exit "$_py_rc"
+fi
+if [[ "$_mk_canon" != "$_mk_dir" ]]; then
+  umask "$old_umask"
+  die "Failed to validate private work directory: $_mk_dir"
+fi
+if [[ "$_mk_dir" == "$REPO_DIR" || "$_mk_dir" == "$REPO_DIR/"* || "$REPO_DIR" == "$_mk_dir/"* ]]; then
+  umask "$old_umask"
+  die "Refusing CI work directory overlapping repository directory: $_mk_dir (repo: $REPO_DIR)"
 fi
 CI_WORK="$_mk_dir"
-builtin unset -v -- _mk_dir
+builtin unset -v -- _mk_dir _mk_rc _mk_canon _py_rc
 mkdir -p -m 700 -- \
   "$CI_WORK/tmp" \
   "$CI_WORK/wt-scan" \
@@ -1035,28 +1096,41 @@ check_gitleaks_policy() {
   fi
 
   GIT_BIN="$(resolve_nonshim git || true)"
+  [[ -z "$GIT_BIN" || "$GIT_BIN" == /*/* ]] || die "Invalid GIT_BIN path: $GIT_BIN"
   local git_state_file="$CI_WORK/in-git-repo.state"
-  "$PYTHON3_BIN" -I -B - "$REPO_DIR" "$PINNED_IGNORE" "$git_state_file" "$GIT_BIN" <<'PY'
+  local _py_rc=0
+  "$PYTHON3_BIN" -I -B - "$REPO_DIR" "$PINNED_IGNORE" "$git_state_file" "$GIT_BIN" <<'PY' || _py_rc=$?
 import hashlib
 import os
 import stat
 import subprocess
 import sys
+import warnings
 
 
 def err_write(msg):
-    if sys.stderr is None:
-        return
     try:
-        fd = sys.stderr.fileno()
         view = memoryview(msg.encode("utf-8", "replace"))
         while view:
-            n = os.write(fd, view)
+            n = os.write(2, view)
             if n <= 0:
                 break
             view = view[n:]
-    except (OSError, ValueError, AttributeError):
+    except OSError:
         pass
+
+
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
 
 
 def die(msg):
@@ -1233,13 +1307,13 @@ def validate_ignore_bytes(raw, label):
         die(f"Unexpected {label} entries.\nExpected: {expected_ignores}\nActual:   {entries}")
 
 
-try:
-    root_fd = os.open(repo_dir, dir_flags)
-except OSError as exc:
-    die(f"failed to open repository root directory {repo_dir}: {exc}")
-
+root_fd = -1
 in_git_repo = 0
 try:
+    try:
+        root_fd = os.open(repo_dir, dir_flags)
+    except OSError as exc:
+        die(f"failed to open repository root directory {repo_dir}: {exc}")
     scan_overrides(root_fd, "", True)
     if bad_toml:
         err_write("ERROR [ci-local]: Refusing forbidden .gitleaks.toml override file(s):\n")
@@ -1282,6 +1356,8 @@ try:
             die(f"Refusing non-regular/non-directory .git in repository root: {git_entry}")
         if not git_bin:
             die("Repository contains .git but git is not found on PATH")
+        if not git_bin.startswith("/") or "/" not in git_bin[1:]:
+            die(f"Invalid GIT_BIN path: {git_bin}")
         try:
             top_proc = subprocess.run([git_bin, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
         except OSError as exc:
@@ -1295,15 +1371,24 @@ try:
             die("refusing invalid canonical git toplevel")
         trimmed_top = git_top.rstrip("/") or "/"
         if trimmed_top == "/":
-            die(f"invalid git toplevel: {git_top}")
+            die(f"refusing root directory as git toplevel: {git_top}")
         top_parts = [p for p in trimmed_top.split("/") if p]
         if os.path.isabs(trimmed_top):
             if "." in top_parts:
-                die(f"invalid git toplevel: {git_top}")
+                die(f"refusing '.' component in git toplevel: {git_top}")
+            if ".." in top_parts:
+                die(f"refusing '..' component in git toplevel: {git_top}")
         elif trimmed_top != ".":
             top_check = top_parts[1:] if top_parts and top_parts[0] == "." else top_parts
             if "." in top_check:
-                die(f"invalid git toplevel: {git_top}")
+                die(f"refusing '.' component in git toplevel: {git_top}")
+            seen_non_dotdot = False
+            for part in top_check:
+                if part == "..":
+                    if seen_non_dotdot:
+                        die(f"refusing '..' component in git toplevel: {git_top}")
+                else:
+                    seen_non_dotdot = True
         try:
             st_top = os.lstat(trimmed_top)
             if stat.S_ISLNK(st_top.st_mode) or not stat.S_ISDIR(st_top.st_mode):
@@ -1401,10 +1486,12 @@ try:
                 if old_oid not in allowed or new_oid not in allowed:
                     die(f"Unpinned git history blob OID for {path}: old={old_oid} new={new_oid} (expected in {sorted(allowed)})")
 finally:
-    os.close(root_fd)
+    if root_fd >= 0:
+        os.close(root_fd)
 
 write_private_file(git_state_out, f"{in_git_repo}\n".encode("ascii"))
 PY
+  (( _py_rc == 0 )) || return "$_py_rc"
   [[ -f "$git_state_file" && ! -L "$git_state_file" ]] || die "Missing or symlinked git state file: $git_state_file"
   IFS= read -r IN_GIT_REPO < "$git_state_file"
   [[ "$IN_GIT_REPO" == "0" || "$IN_GIT_REPO" == "1" ]] || die "Invalid git repository state: $IN_GIT_REPO"
@@ -1413,8 +1500,10 @@ PY
 }
 
 # Stage working-tree or non-git files into $CI_WORK/wt-scan using strict dual-dir_fd
-# + O_NOFOLLOW traversal on BOTH source and destination, rejecting '..' traversal,
-# absolute paths, symlink escapes, non-regular files, and inode swaps.
+# + O_NOFOLLOW traversal on BOTH source and destination, failing closed on ALL symlinks
+# (zero-symlink repo policy), '..' traversal, absolute paths, symlink escapes, non-regular
+# files, and inode swaps. Uses direct os.write(2, ...) + warnings.showwarning direct-FD-2
+# hook so 2>&- (EBADF) or broken-pipe (EPIPE) stderr never triggers CPython exit 120.
 # Skips ONLY exact root .gitleaksignore (after verifying S_ISREG via dir_fd lstat).
 copy_for_scan_batch() {
   local mode="$1"
@@ -1425,21 +1514,32 @@ import os
 import shutil
 import stat
 import sys
+import warnings
 
 
 def err_write(msg):
-    if sys.stderr is None:
-        return
     try:
-        fd = sys.stderr.fileno()
         view = memoryview(msg.encode("utf-8", "replace"))
         while view:
-            n = os.write(fd, view)
+            n = os.write(2, view)
             if n <= 0:
                 break
             view = view[n:]
-    except (OSError, ValueError, AttributeError):
+    except OSError:
         pass
+
+
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
 
 
 def fail(msg):
@@ -1584,16 +1684,17 @@ def stage_one(root_fd, scan_root_fd, rel):
             os.close(cur_fd)
 
 
+root_fd = -1
+scan_root_fd = -1
 try:
-    root_fd = os.open(repo_dir, dir_flags)
-except OSError as exc:
-    fail(f"failed to open repository directory for secret scan: {exc}")
-try:
-    scan_root_fd = os.open(scan_dir, dir_flags)
-except OSError as exc:
-    os.close(root_fd)
-    fail(f"failed to open staging directory for secret scan: {exc}")
-try:
+    try:
+        root_fd = os.open(repo_dir, dir_flags)
+    except OSError as exc:
+        fail(f"failed to open repository directory for secret scan: {exc}")
+    try:
+        scan_root_fd = os.open(scan_dir, dir_flags)
+    except OSError as exc:
+        fail(f"failed to open staging directory for secret scan: {exc}")
     seen = set()
     copied = 0
 
@@ -1655,8 +1756,10 @@ try:
 
     copied += walk_tree(root_fd, "", True, mode == "git")
 finally:
-    os.close(scan_root_fd)
-    os.close(root_fd)
+    if scan_root_fd >= 0:
+        os.close(scan_root_fd)
+    if root_fd >= 0:
+        os.close(root_fd)
 
 sys.stdout.write(str(copied))
 PY
@@ -1807,28 +1910,40 @@ check_shell_syntax() {
   if [[ -e crates || -L crates ]]; then
     [[ ! -L crates ]] || die "Refusing symlinked crates directory"
     [[ -d crates ]] || die "crates path is not a directory"
-    "$PYTHON3_BIN" -I -B - "$REPO_DIR" <<'PY'
+    local _py_rc=0
+    "$PYTHON3_BIN" -I -B - "$REPO_DIR" <<'PY' || _py_rc=$?
 import os
 import posixpath
 import re
 import stat
 import sys
 import tomllib
+import warnings
 
 
 def err_write(msg):
-    if sys.stderr is None:
-        return
     try:
-        fd = sys.stderr.fileno()
         view = memoryview(msg.encode("utf-8", "replace"))
         while view:
-            n = os.write(fd, view)
+            n = os.write(2, view)
             if n <= 0:
                 break
             view = view[n:]
-    except (OSError, ValueError, AttributeError):
+    except OSError:
         pass
+
+
+_orig_showwarning = warnings.showwarning
+
+
+def _showwarning(message, category, filename, lineno, file=None, line=None):
+    if file is None:
+        err_write(warnings.formatwarning(message, category, filename, lineno, line))
+    else:
+        _orig_showwarning(message, category, filename, lineno, file=file, line=line)
+
+
+warnings.showwarning = _showwarning
 
 
 def die(msg):
@@ -1923,18 +2038,19 @@ mod_re = re.compile(
 )
 
 repo_dir = sys.argv[1]
-try:
-    root_fd = os.open(repo_dir, dir_flags)
-except OSError as exc:
-    die(f"failed to open repository root: {exc}")
-
 orphans = []
+root_fd = -1
 try:
     try:
-        crates_fd = os.open("crates", dir_flags, dir_fd=root_fd)
+        root_fd = os.open(repo_dir, dir_flags)
     except OSError as exc:
-        die(f"refusing symlinked or inaccessible crates directory: {exc}")
+        die(f"failed to open repository root: {exc}")
+    crates_fd = -1
     try:
+        try:
+            crates_fd = os.open("crates", dir_flags, dir_fd=root_fd)
+        except OSError as exc:
+            die(f"refusing symlinked or inaccessible crates directory: {exc}")
         crate_names = []
         try:
             with os.scandir(crates_fd) as it:
@@ -1947,11 +2063,12 @@ try:
         crate_names.sort()
 
         for cname in crate_names:
+            crate_fd = -1
             try:
-                crate_fd = os.open(cname, dir_flags, dir_fd=crates_fd)
-            except OSError as exc:
-                die(f"refusing symlinked or inaccessible crate directory crates/{cname}: {exc}")
-            try:
+                try:
+                    crate_fd = os.open(cname, dir_flags, dir_fd=crates_fd)
+                except OSError as exc:
+                    die(f"refusing symlinked or inaccessible crate directory crates/{cname}: {exc}")
                 try:
                     os.lstat("Cargo.toml", dir_fd=crate_fd)
                 except FileNotFoundError:
@@ -1974,12 +2091,13 @@ try:
                     die(f"crates/{cname}/tests is not a real directory")
 
                 # Collect only Cargo's auto-discovered test entrypoints: tests/*.rs and tests/*/main.rs.
-                try:
-                    tests_fd = os.open("tests", dir_flags, dir_fd=crate_fd)
-                except OSError as exc:
-                    die(f"failed to open crates/{cname}/tests: {exc}")
                 entrypoints = []
+                tests_fd = -1
                 try:
+                    try:
+                        tests_fd = os.open("tests", dir_flags, dir_fd=crate_fd)
+                    except OSError as exc:
+                        die(f"failed to open crates/{cname}/tests: {exc}")
                     sub_dirs = []
                     try:
                         with os.scandir(tests_fd) as tit:
@@ -1992,11 +2110,12 @@ try:
                     except OSError as exc:
                         die(f"failed to scan crates/{cname}/tests: {exc}")
                     for sub in sub_dirs:
+                        sub_fd = -1
                         try:
-                            sub_fd = os.open(sub, dir_flags, dir_fd=tests_fd)
-                        except OSError as exc:
-                            die(f"failed to open crates/{cname}/tests/{sub}: {exc}")
-                        try:
+                            try:
+                                sub_fd = os.open(sub, dir_flags, dir_fd=tests_fd)
+                            except OSError as exc:
+                                die(f"failed to open crates/{cname}/tests/{sub}: {exc}")
                             try:
                                 mst = os.lstat("main.rs", dir_fd=sub_fd)
                                 if stat.S_ISREG(mst.st_mode):
@@ -2006,9 +2125,11 @@ try:
                             except OSError as exc:
                                 die(f"failed to stat crates/{cname}/tests/{sub}/main.rs: {exc}")
                         finally:
-                            os.close(sub_fd)
+                            if sub_fd >= 0:
+                                os.close(sub_fd)
                 finally:
-                    os.close(tests_fd)
+                    if tests_fd >= 0:
+                        os.close(tests_fd)
 
                 covered = set()
                 for target in manifest.get("test", []):
@@ -2034,11 +2155,14 @@ try:
                     if ep not in covered:
                         orphans.append(f"crates/{cname}/{ep}")
             finally:
-                os.close(crate_fd)
+                if crate_fd >= 0:
+                    os.close(crate_fd)
     finally:
-        os.close(crates_fd)
+        if crates_fd >= 0:
+            os.close(crates_fd)
 finally:
-    os.close(root_fd)
+    if root_fd >= 0:
+        os.close(root_fd)
 
 if orphans:
     err_write("ERROR [ci-local]: Orphaned integration test entrypoint(s) in autotests=false crate(s):\n")
@@ -2046,6 +2170,7 @@ if orphans:
         err_write(f"  {o}\n")
     sys.exit(1)
 PY
+    (( _py_rc == 0 )) || return "$_py_rc"
   fi
 }
 run_stage "shell syntax check (scripts/*.sh, bin/*)" check_shell_syntax

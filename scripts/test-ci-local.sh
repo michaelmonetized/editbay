@@ -48,6 +48,7 @@ while IFS= builtin read -r _fleet_ci_fn; do
 done < <(builtin compgen -A function || builtin true)
 builtin wait "$!" 2>/dev/null || builtin true
 builtin unset -v -- _fleet_ci_fn
+builtin export -n -- IFS 2>/dev/null || builtin true
 IFS=$' \t\n'
 builtin set -euo pipefail
 _fleet_ci_env_bin=""
@@ -91,7 +92,9 @@ builtin unset -v -- CDPATH BASH_ENV ENV GLOBIGNORE FUNCNEST EXECIGNORE BASH_COMP
   REAL_BASH REAL_PYTHON3 REAL_GIT REAL_GITLEAKS REAL_PRINTF REAL_CAT \
   REAL_MKFIFO REAL_RM REAL_SLEEP REAL_STAT REAL_READLINK \
   SHARED_BIN_1_1 SHARED_BIN_0_1 SHARED_BIN_1_0 \
+  _mk_dir _mk_rc _mk_canon \
   _fleet_ci_fd0 _fleet_ci_fd1 _fleet_ci_fd2 _fleet_ci_fd2_closed \
+  _fleet_ci_fn _fleet_ci_env _fleet_ci_env_bin \
   _editbay_ci_fd0 _editbay_ci_fd1 _editbay_ci_fd2
 for _tci_var in \
   "${!FLEET_CI_@}" "${!EDITBAY_@}" "${!PYTHON@}" "${!GIT_@}" "${!GITLEAKS_@}" \
@@ -122,12 +125,24 @@ _check_non_symlink_parent() {
       printf 'FAIL: refusing dot component in %s: %s\n' "$label" "$p" >&2 || true
       exit 1
     }
+    [[ "${p}/" != *"/../"* ]] || {
+      printf "FAIL: refusing '..' component in %s: %s\n" "$label" "$p" >&2 || true
+      exit 1
+    }
   elif [[ "$p" != "." ]]; then
     local _chk="${p#./}"
     [[ "/${_chk}/" != *"/./"* ]] || {
       printf 'FAIL: refusing dot component in %s: %s\n' "$label" "$p" >&2 || true
       exit 1
     }
+    local _rest="$_chk"
+    while [[ "$_rest" == "../"* ]]; do
+      _rest="${_rest#../}"
+    done
+    if [[ "$_rest" != ".." && "/${_rest}/" == *"/../"* ]]; then
+      printf "FAIL: refusing '..' component in %s: %s\n" "$label" "$p" >&2 || true
+      exit 1
+    fi
   fi
   [[ -d "$p" && ! -L "$p" ]] || {
     printf 'FAIL: missing or symlinked %s: %s\n' "$label" "$p" >&2 || true
@@ -452,8 +467,31 @@ fi
 
 old_umask="$(umask)"
 umask 077
-TEST_ROOT="$("$MKTEMP_BIN" -d -- "$SCRATCH_PARENT/editbay-ci-test.XXXXXX")"
+_mk_rc=0
+_mk_dir="$("$MKTEMP_BIN" -d -- "$SCRATCH_PARENT/editbay-ci-test.XXXXXX")" || _mk_rc=$?
 umask "$old_umask"
+if (( _mk_rc != 0 )) \
+  || [[ -z "$_mk_dir" \
+  || "$_mk_dir" == *$'\n'* \
+  || "$_mk_dir" == *$'\r'* \
+  || "$_mk_dir" != "$SCRATCH_PARENT/editbay-ci-test."?* \
+  || "${_mk_dir#"$SCRATCH_PARENT/"}" == */* \
+  || "$_mk_dir" == "/" \
+  || ! -d "$_mk_dir" \
+  || -L "$_mk_dir" \
+  || ! -r "$_mk_dir" \
+  || ! -w "$_mk_dir" \
+  || ! -x "$_mk_dir" ]]; then
+  fail "Failed to create private test scratch directory"
+fi
+_mk_canon="$("$REAL_READLINK" -f -- "$_mk_dir" 2>/dev/null || true)"
+[[ -n "$_mk_canon" && "$_mk_canon" == "$_mk_dir" ]] \
+  || fail "Failed to validate private test scratch directory: $_mk_dir"
+if [[ "$_mk_dir" == "$ROOT" || "$_mk_dir" == "$ROOT/"* || "$ROOT" == "$_mk_dir/"* ]]; then
+  fail "Refusing test scratch directory overlapping repository root: $_mk_dir (root: $ROOT)"
+fi
+TEST_ROOT="$_mk_dir"
+builtin unset -v -- _mk_dir _mk_rc _mk_canon
 
 # Assemble synthetic secret & allow-tag dynamically at runtime so this test
 # script contains zero literal secret patterns.
@@ -1456,12 +1494,13 @@ import sys
 
 colon_decoy_dir = sys.argv[1]
 banned = {
-    "POSIXLY_CORRECT", "TMOUT", "SHELLOPTS", "BASHOPTS",
+    "POSIXLY_CORRECT", "TMOUT", "SHELLOPTS", "BASHOPTS", "IFS",
     "GLOBIGNORE", "FUNCNEST", "BASH_COMPAT", "BASH_XTRACEFD", "PS4",
     "TAR_OPTIONS", "UNZIP", "UNZIPOPT", "GZIP", "BZIP", "BZIP2",
     "XZ_OPT", "XZ_DEFAULTS",
     "CI_WORK", "EMPTY_IGNORE", "PINNED_IGNORE", "STRICT",
     "REPO_DIR", "PYTHON3_BIN", "CANON_HOME", "IN_GIT_REPO",
+    "_mk_dir", "_mk_rc", "_mk_canon", "_py_rc",
 }
 bad = [
     k for k in os.environ
@@ -1562,6 +1601,13 @@ if mode in ("full", "full_closed_stdin"):
     env["BZIP2"] = "--invalid-hostile-bzip2-opt"
     env["XZ_OPT"] = "--invalid-hostile-xz-opt"
     env["XZ_DEFAULTS"] = "--invalid-hostile-xz-defaults"
+    env["_mk_dir"] = "/bad/mkdir"
+    env["_mk_rc"] = "9"
+    env["_mk_canon"] = "/bad/mkcanon"
+    env["_py_rc"] = "9"
+    env["_fleet_ci_fn"] = "bad_fn"
+    env["_fleet_ci_env"] = "bad_env"
+    env["_fleet_ci_env_bin"] = "/bad/env"
 elif mode == "smuggle_one":
     env["POSIXLY_CORRECT"] = "1"
     env["BASH_FUNC_my-cmd%%"] = make_func_body("my-cmd")
@@ -2054,6 +2100,76 @@ with open(out_f, "wb") as fout, open(err_f, "wb") as ferr:
 PY
 }
 
+# Timeout-guarded broken-stderr-pipe (EPIPE + SIGPIPE=SIG_IGN) runner so Bash `>&2 || true`
+# survives EPIPE while unhardened Python `sys.stderr.write` / `warnings.warn` exits 120.
+# Usage: run_adv_epipe <timeout_s> <cwd> <out_file> [KEY=VAL ...] -- <cmd> [args...]
+run_adv_epipe() {
+  local timeout_s="$1" cwd="$2" out_f="$3"
+  shift 3
+  LAST_RC=0
+  "$REAL_PYTHON3" -I -B - "$timeout_s" "$cwd" "$out_f" "$@" <<'PY' || LAST_RC=$?
+import os
+import signal
+import subprocess
+import sys
+
+timeout_s, cwd, out_f = float(sys.argv[1]), sys.argv[2], sys.argv[3]
+rest = sys.argv[4:]
+if "--" not in rest:
+    sys.stderr.write("run_adv_epipe internal error: missing '--'\n")
+    sys.exit(2)
+sep = rest.index("--")
+env = {}
+for kv in rest[:sep]:
+    k, v = kv.split("=", 1)
+    env[k] = v
+cmd = rest[sep + 1 :]
+
+r_fd, w_fd = os.pipe()
+os.close(r_fd)
+
+
+def _preexec():
+    signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+
+
+try:
+    with open(out_f, "wb") as fout:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=fout,
+            stderr=w_fd,
+            close_fds=True,
+            start_new_session=True,
+            preexec_fn=_preexec,
+        )
+        os.close(w_fd)
+        w_fd = -1
+        try:
+            rc = proc.wait(timeout=timeout_s)
+            sys.exit(128 - rc if rc < 0 else rc)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+            sys.exit(124)
+finally:
+    if w_fd >= 0:
+        os.close(w_fd)
+PY
+}
+
 # Split-stdout/stderr, timeout-guarded adversarial BASH_FUNC_* runner with closed-FD support.
 # Usage: run_hostile_split <mode:full|full_closed_stdin|smuggle_one> <close_fds:none|0|1|2> <timeout_s> <cwd> <hlog> <out_f> <err_f> [KEY=VAL ...] -- <cmd> [args...]
 run_hostile_split() {
@@ -2138,6 +2254,13 @@ if mode in ("full", "full_closed_stdin"):
     env["BZIP2"] = "--invalid-hostile-bzip2-opt"
     env["XZ_OPT"] = "--invalid-hostile-xz-opt"
     env["XZ_DEFAULTS"] = "--invalid-hostile-xz-defaults"
+    env["_mk_dir"] = "/bad/mkdir"
+    env["_mk_rc"] = "9"
+    env["_mk_canon"] = "/bad/mkcanon"
+    env["_py_rc"] = "9"
+    env["_fleet_ci_fn"] = "bad_fn"
+    env["_fleet_ci_env"] = "bad_env"
+    env["_fleet_ci_env_bin"] = "/bad/env"
 elif mode == "smuggle_one":
     env["POSIXLY_CORRECT"] = "1"
     env["BASH_FUNC_my-cmd%%"] = make_func_body("my-cmd")
@@ -2961,8 +3084,10 @@ import os, sys
 
 allow_cargo_home, allow_rustup_home = sys.argv[1], sys.argv[2]
 banned = {
-    "EXECIGNORE", "BASH_COMPAT",
-    "_fleet_ci_fd0", "_fleet_ci_fd1", "_fleet_ci_fd2",
+    "IFS", "EXECIGNORE", "BASH_COMPAT",
+    "_fleet_ci_fd0", "_fleet_ci_fd1", "_fleet_ci_fd2", "_fleet_ci_fd2_closed",
+    "_fleet_ci_fn", "_fleet_ci_env", "_fleet_ci_env_bin",
+    "_mk_dir", "_mk_rc", "_mk_canon", "_py_rc",
     "_editbay_ci_fd0", "_editbay_ci_fd1", "_editbay_ci_fd2",
     "CI_TMPDIR", "CI_WORK",
     "TAR_OPTIONS", "UNZIP", "UNZIPOPT", "GZIP", "BZIP", "BZIP2", "XZ_OPT", "XZ_DEFAULTS",
@@ -3009,11 +3134,20 @@ run_adv none 30 "$FX_REPO" "$out_f" "$err_f" \
   "CI_WORK=/bad/ciwork" \
   "FLEET_CI_REPO_DIR=$FX_REPO" \
   "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+  "IFS=a:e:" \
   "EXECIGNORE=*" \
   "BASH_COMPAT=4.2" \
   "_fleet_ci_fd0=99" \
   "_fleet_ci_fd1=99" \
   "_fleet_ci_fd2=99" \
+  "_fleet_ci_fd2_closed=1" \
+  "_fleet_ci_fn=bad_fn" \
+  "_fleet_ci_env=bad_env" \
+  "_fleet_ci_env_bin=/bad/env" \
+  "_mk_dir=/bad/mkdir" \
+  "_mk_rc=9" \
+  "_mk_canon=/bad/mkcanon" \
+  "_py_rc=9" \
   "_editbay_ci_fd0=99" \
   "_editbay_ci_fd1=99" \
   "_editbay_ci_fd2=99" \
@@ -3269,7 +3403,7 @@ def extract_func_body(lines, func_name):
     body = []
     for line in lines[start:]:
         body.append(line)
-        stripped = line.split("#", 1)[0]
+        stripped = re.sub(r"(^|\s)#.*$", "", line)
         depth += stripped.count("{") - stripped.count("}")
         if depth == 0 and len(body) > 1:
             return "\n".join(body)
@@ -3293,11 +3427,16 @@ for path in sys.argv[1:]:
     fd2_idx = next((i for i, l in enumerate(lines) if "_fleet_ci_fd2_closed=0" in l), -1)
     fdinfo_idx = next((i for i, l in enumerate(lines) if "/proc/self/fdinfo/2" in l), -1)
     xtrace_idx = next((i for i, l in enumerate(lines) if 'if [[ -n "${BASH_XTRACEFD+x}" ]]; then' in l), -1)
+    compgen_idx = next((i for i, l in enumerate(lines) if "done < <(builtin compgen -A function || builtin true)" in l), -1)
+    export_ifs_idx = next((i for i, l in enumerate(lines) if "builtin export -n -- IFS" in l), -1)
+    reset_ifs_idx = next((i for i, l in enumerate(lines) if l.strip() == "IFS=$' \\t\\n'"), -1)
+    set_strict_idx = next((i for i, l in enumerate(lines) if l.strip() == "builtin set -euo pipefail"), -1)
     env_loop_idx = next((i for i, l in enumerate(lines) if 'done < <("$_fleet_ci_env_bin" -0)' in l), -1)
     exec_close_idx = next((i for i, l in enumerate(lines) if l.strip() == "exec 2>&-"), -1)
-    assert 0 <= shopt_idx < fd2_idx < fdinfo_idx < xtrace_idx < env_loop_idx < exec_close_idx, (
+    assert 0 <= shopt_idx < fd2_idx < fdinfo_idx < xtrace_idx < compgen_idx < export_ifs_idx < reset_ifs_idx < set_strict_idx < env_loop_idx < exec_close_idx, (
         f"{path}: invalid startup order (shopt={shopt_idx}, fd2={fd2_idx}, fdinfo={fdinfo_idx}, "
-        f"xtrace={xtrace_idx}, env_loop={env_loop_idx}, exec_close={exec_close_idx})"
+        f"xtrace={xtrace_idx}, compgen={compgen_idx}, export_ifs={export_ifs_idx}, "
+        f"reset_ifs={reset_ifs_idx}, set_strict={set_strict_idx}, env_loop={env_loop_idx}, exec_close={exec_close_idx})"
     )
     assert "varredir_close" in lines[shopt_idx] and "bash_source_fullpath" in lines[shopt_idx], (
         f"{path}: pre-FD-save shopt -u missing varredir_close or bash_source_fullpath"
@@ -3312,6 +3451,21 @@ for path in sys.argv[1:]:
     assert 'builtin wait "$!"' in after_env, f"{path}: missing fail-closed builtin wait after env -0"
     assert 'INVOKED_SCRIPT="${0:-}"' in text, f"{path}: missing INVOKED_SCRIPT=\"${{0:-}}\" guard"
 
+    # Zero unguarded >&2 diagnostics (full file on ci-local.sh; startup/header/helpers pre-make_stub_bin on test-ci-local.sh)
+    scan_end = len(lines) if is_ci else next(
+        (i for i, l in enumerate(lines) if l.startswith("make_stub_bin() {")),
+        len(lines),
+    )
+    for idx, line in enumerate(lines[:scan_end], start=1):
+        stripped = line.lstrip()
+        if stripped.startswith("#") or ">&2" not in line:
+            continue
+        if re.search(r"\b9>&2\b|\{_fleet_ci_fd2\}>&2|2>&1|2>&-", line):
+            continue
+        assert re.search(r"\|\|\s*(builtin\s+)?true\b", line), (
+            f"{path}:{idx}: unguarded >&2 diagnostic: {line.strip()}"
+        )
+
     if is_ci:
         # Zero post-startup top-level procsubs after exec 2>&-
         for idx, line in enumerate(lines[exec_close_idx + 1 :], start=exec_close_idx + 2):
@@ -3325,20 +3479,54 @@ for path in sys.argv[1:]:
             assert not re.search(r"\btrap\s+-\s+.*\b(INT|TERM|HUP)\b", code), (
                 f"{path}:{idx}: forbidden signal unmasking trap -: {line}"
             )
-        # All 5 inline <<'PY' blocks in ci-local.sh must use os.write and zero buffered sys.stderr writes
-        py_blocks = list(re.finditer(r"<<'PY'\n(.*?)\nPY\b", text, re.S))
+        # GIT_BIN /*/* guard
+        assert '[[ -n "$GIT_BIN" && "$GIT_BIN" == /*/* ]]' in text, (
+            f"{path}: missing GIT_BIN /*/* guard"
+        )
+        # Bidirectional _mk_dir repo-overlap + _mk_rc + _mk_canon at BOTH cleanup-owned mktemp sites
+        bidir_hits = re.findall(r'\|\| "\$REPO_DIR" == "\$_mk_dir/"\*', text)
+        assert len(bidir_hits) == 2, f"{path}: expected 2 bidirectional _mk_dir overlap checks, found {len(bidir_hits)}"
+        mk_canon_hits = re.findall(r'_mk_canon="\$\(validate_dir_py tmpdir "\$_mk_dir"', text)
+        assert len(mk_canon_hits) == 2, f"{path}: expected 2 _mk_canon validate_dir_py checks, found {len(mk_canon_hits)}"
+        assert text.count("_mk_rc=0") >= 2, f"{path}: expected >=2 _mk_rc=0 post-mktemp checks"
+        # '..' symlink-traversal closure across validate_dir_py, validate_startup_paths_py, and check_gitleaks_policy git_top
+        assert text.count("seen_non_dotdot = False") == 3, (
+            f"{path}: expected 3 seen_non_dotdot '..' traversal guards (validate_dir_py, validate_startup_paths_py, git_top)"
+        )
+        assert "refusing '..' component in git toplevel" in text, (
+            f"{path}: missing git_top '..' component refusal message"
+        )
+        # All 5 inline <<'PY' blocks in ci-local.sh must use direct os.write(2, ...), zero sys.stderr, and warnings.showwarning hook
+        py_blocks = list(re.finditer(r"<<'PY'[^\n]*\n(.*?)\nPY\b", text, re.S))
         assert len(py_blocks) == 5, f"{path}: expected exact 5 inline PY blocks, found {len(py_blocks)}"
         for b_idx, m in enumerate(py_blocks, start=1):
             body = m.group(1)
-            assert "os.write(" in body and "sys.stderr.fileno()" in body, (
-                f"{path}: PY block #{b_idx} missing direct os.write(sys.stderr.fileno(), ...)"
+            assert "os.write(2," in body, (
+                f"{path}: PY block #{b_idx} missing direct os.write(2, ...)"
             )
-            assert "sys.stderr.write" not in body, (
-                f"{path}: PY block #{b_idx} still uses buffered sys.stderr.write"
+            assert "sys.stderr" not in body, (
+                f"{path}: PY block #{b_idx} references sys.stderr"
             )
-            assert not re.search(r"file\s*=\s*sys\.stderr", body), (
-                f"{path}: PY block #{b_idx} uses print(..., file=sys.stderr)"
+            assert "warnings.showwarning = _showwarning" in body and "err_write(warnings.formatwarning(" in body, (
+                f"{path}: PY block #{b_idx} missing 3fed0a7 warnings.showwarning direct-FD-2 hook"
             )
+    else:
+        # test-ci-local.sh self-hardening: _check_non_symlink_parent '..' closure + hardened TEST_ROOT mktemp
+        parent_fn = extract_func_body(lines, "_check_non_symlink_parent")
+        assert parent_fn is not None and '"/../"*' in parent_fn and "refusing '..' component" in parent_fn, (
+            f"{path}: _check_non_symlink_parent missing '..' symlink-traversal closure"
+        )
+        head_section = "\n".join(lines[:scan_end])
+        for needle in (
+            "_mk_rc=0",
+            '!= "$SCRATCH_PARENT/editbay-ci-test."?*',
+            '! -r "$_mk_dir" \\',
+            '! -w "$_mk_dir" \\',
+            '! -x "$_mk_dir"',
+            '_mk_canon="$("$REAL_READLINK" -f -- "$_mk_dir"',
+            '|| "$ROOT" == "$_mk_dir/"*',
+        ):
+            assert needle in head_section, f"{path}: TEST_ROOT mktemp hardening missing: {needle}"
 
     safe_rm_body = extract_func_body(lines, "safe_rm_dir")
     assert safe_rm_body is not None, f"{path}: safe_rm_dir() not found"
@@ -4039,11 +4227,13 @@ set -euo pipefail
 import os, sys
 allow_cargo_home, allow_rustup_home = sys.argv[1], sys.argv[2]
 forbidden = {
-    "CLIPPY_CONF_DIR", "CLIPPY_DISABLE_DOCS_LINKS",
+    "IFS", "CLIPPY_CONF_DIR", "CLIPPY_DISABLE_DOCS_LINKS",
     "XDG_SESSION_TYPE", "DESKTOP_SESSION",
     "CI_TMPDIR", "CI_WORK", "BASE_TMPDIR", "EMPTY_IGNORE", "PINNED_IGNORE",
-    "CLEANUP_DONE", "FIND_BIN", "_fleet_ci_fd2_closed", "IN_GIT_REPO",
-    "STRICT", "USER_SET_BUILD_JOBS",
+    "CLEANUP_DONE", "FIND_BIN", "_fleet_ci_fd2_closed",
+    "_fleet_ci_fn", "_fleet_ci_env", "_fleet_ci_env_bin",
+    "_mk_dir", "_mk_rc", "_mk_canon", "_py_rc",
+    "IN_GIT_REPO", "STRICT", "USER_SET_BUILD_JOBS",
 }
 leaked = sorted(k for k in forbidden if k in os.environ)
 if leaked:
@@ -4078,12 +4268,15 @@ cat > "$FX_REPO/scripts/test-ci-local.sh" <<EOF
 set -euo pipefail
 for v in CLIPPY_CONF_DIR CLIPPY_DISABLE_DOCS_LINKS XDG_SESSION_TYPE DESKTOP_SESSION \
   CI_TMPDIR CI_WORK BASE_TMPDIR EMPTY_IGNORE PINNED_IGNORE \
-  CLEANUP_DONE FIND_BIN _fleet_ci_fd2_closed IN_GIT_REPO STRICT USER_SET_BUILD_JOBS; do
+  CLEANUP_DONE FIND_BIN _fleet_ci_fd2_closed _fleet_ci_fn _fleet_ci_env _fleet_ci_env_bin \
+  _mk_dir _mk_rc _mk_canon _py_rc IN_GIT_REPO STRICT USER_SET_BUILD_JOBS; do
   if [[ -n "\${!v+x}" ]]; then
     printf 'STAGE6_LEAK:%s=%s\n' "\$v" "\${!v}" >&2
     exit 1
   fi
 done
+[[ "\$IFS" == \$' \t\n' ]] || { echo "STAGE6_BAD_IFS" >&2; exit 1; }
+"${REAL_PYTHON3}" -I -B -c 'import os, sys; sys.exit(91 if "IFS" in os.environ else 0)'
 [[ "\${CARGO_BUILD_JOBS:-}" == "3" \
   && "\${RUST_TEST_THREADS:-}" == "3" \
   && "\${RAYON_NUM_THREADS:-}" == "3" \
@@ -4104,9 +4297,12 @@ git_clean "$FX_REPO" commit -q -m "add sec19 internal-var & clippy probes"
 # (a) --help with poisoned internal vars
 run_adv none 15 "$FX_REPO" "$out_f" "$err_f" \
   "HOME=$FX_HOME" "PATH=$probe_bin" \
+  "IFS=a:e:" \
   "CI_TMPDIR=$sent_ci_tmp" "CI_WORK=$sent_ci_work" "BASE_TMPDIR=$sent_base_tmp" \
   "EMPTY_IGNORE=$sent_empty_ign" "PINNED_IGNORE=$sent_pinned_ign" \
   "CLEANUP_DONE=1" "FIND_BIN=/nonexistent/evil-find" "_fleet_ci_fd2_closed=1" \
+  "_fleet_ci_fn=bad_fn" "_fleet_ci_env=bad_env" "_fleet_ci_env_bin=/bad/env" \
+  "_mk_dir=$sent_ci_work" "_mk_rc=9" "_mk_canon=$sent_ci_work" "_py_rc=9" \
   "IN_GIT_REPO=1" "STRICT=1" "USER_SET_BUILD_JOBS=1" \
   -- "$REAL_BASH" -- "$CI_LOCAL" --help
 (( LAST_RC == 0 )) || fail "19.3 --help with internal vars failed (rc=$LAST_RC)"
@@ -4115,9 +4311,12 @@ run_adv none 15 "$FX_REPO" "$out_f" "$err_f" \
 run_adv none 15 "$FX_REPO" "$out_f" "$err_f" \
   "HOME=$FX_HOME" "PATH=$probe_bin" "TMPDIR=/" \
   "FLEET_CI_REPO_DIR=$FX_REPO" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+  "IFS=a:e:" \
   "CI_TMPDIR=$sent_ci_tmp" "CI_WORK=$sent_ci_work" "BASE_TMPDIR=$sent_base_tmp" \
   "EMPTY_IGNORE=$sent_empty_ign" "PINNED_IGNORE=$sent_pinned_ign" \
   "CLEANUP_DONE=1" "FIND_BIN=/nonexistent/evil-find" "_fleet_ci_fd2_closed=1" \
+  "_fleet_ci_fn=bad_fn" "_fleet_ci_env=bad_env" "_fleet_ci_env_bin=/bad/env" \
+  "_mk_dir=$sent_ci_work" "_mk_rc=9" "_mk_canon=$sent_ci_work" "_py_rc=9" \
   "IN_GIT_REPO=1" "STRICT=1" "USER_SET_BUILD_JOBS=1" \
   -- "$REAL_BASH" -- "$CI_LOCAL"
 (( LAST_RC == 1 )) || fail "19.3 post-trap fail (TMPDIR=/) expected rc=1, got $LAST_RC"
@@ -4129,6 +4328,7 @@ rm -f -- "$cargo_probe_ran" "$stage6_probe_ran"
 run_adv none 30 "$FX_REPO" "$out_f" "$err_f" \
   "HOME=$FX_HOME" "PATH=$probe_bin" "TMPDIR=$FX_TMP" \
   "FLEET_CI_REPO_DIR=$FX_REPO" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+  "IFS=a:e:" \
   "CLIPPY_CONF_DIR=/bad/clippy" "CLIPPY_DISABLE_DOCS_LINKS=1" \
   "XDG_SESSION_TYPE=wayland" "DESKTOP_SESSION=hyprland" \
   "CARGO_BUILD_JOBS=3" "RUST_TEST_THREADS=3" "RAYON_NUM_THREADS=3" \
@@ -4137,6 +4337,8 @@ run_adv none 30 "$FX_REPO" "$out_f" "$err_f" \
   "CI_TMPDIR=$sent_ci_tmp" "CI_WORK=$sent_ci_work" "BASE_TMPDIR=$sent_base_tmp" \
   "EMPTY_IGNORE=$sent_empty_ign" "PINNED_IGNORE=$sent_pinned_ign" \
   "CLEANUP_DONE=1" "FIND_BIN=/nonexistent/evil-find" "_fleet_ci_fd2_closed=1" \
+  "_fleet_ci_fn=bad_fn" "_fleet_ci_env=bad_env" "_fleet_ci_env_bin=/bad/env" \
+  "_mk_dir=$sent_ci_work" "_mk_rc=9" "_mk_canon=$sent_ci_work" "_py_rc=9" \
   "IN_GIT_REPO=1" "STRICT=1" "USER_SET_BUILD_JOBS=1" \
   -- "$REAL_BASH" -- "$CI_LOCAL"
 (( LAST_RC == 0 )) || fail "19.3 clean full run with internal/CLIPPY vars failed (rc=$LAST_RC) out=$(cat -- "$out_f") err=$(cat -- "$err_f")"
@@ -4396,7 +4598,649 @@ run_editbay_sig_storm "adopted_tmp" "$stage_ready" "$in_cleanup" "$storm_done" \
 pass "deterministic two-way handshake SIGTERM + SIGINT storm cleanup (unset TMPDIR & adopted TMPDIR; rc=143, non-empty 0500 subdirs removed, sentinels preserved)"
 }
 
-# Run all 20 independent fixture groups in parallel (bounded for OOM-safety).
+group_21() {
+# 21. fleet-ci 3fed0a7 parity: builtin export -n -- IFS + POSIXLY_CORRECT smuggling,
+#     CPython 120 direct os.write(2, ...) under 2>&- (EBADF) & broken-pipe EPIPE across
+#     all 5 inline Python blocks, and 5-block extracted warnings.showwarning direct-FD-2
+make_fixture_case "sec21-ifs-cpython120" 1 1 1
+
+local out_f="$FX_DIR/g21.out"
+local err_f="$FX_DIR/g21.err"
+local active_repo="${_EDITBAY_CI_ACTIVE_REPO:-$ROOT}"
+local test_script="$ROOT/scripts/test-ci-local.sh"
+local missing_home="$FX_DIR/nonexistent-home"
+
+# 21.1 Positive control: without `export -n -- IFS`, resetting IFS leaves IFS exported in child os.environ
+run_adv none 10 "$FX_DIR" "$out_f" "$err_f" \
+  "PATH=/usr/bin:/bin" "IFS=a:e:" \
+  -- "$REAL_BASH" -c "IFS=\$' \\t\\n'; \"${REAL_PYTHON3}\" -I -B -c 'import os, sys; print(\"EXPORTED:\" + repr(os.environ.get(\"IFS\"))); sys.exit(0 if \"IFS\" in os.environ else 1)'"
+(( LAST_RC == 0 )) || fail "21.1 IFS export positive control failed (rc=$LAST_RC) err=$(cat -- "$err_f")"
+grep -Fq "EXPORTED:" "$out_f" || fail "21.1 IFS positive control missing EXPORTED marker"
+
+# Hardened ci-local.sh: caller-exported IFS="a:e:" is unexported in child processes while shell IFS is default
+local ifs_bin="$FX_DIR/ifs-bin"
+local ifs_probe_ran="$FX_DIR/ifs-probe.ran"
+cp -a -- "$FX_BIN" "$ifs_bin"
+rm -f -- "$ifs_bin/cargo"
+cat > "$ifs_bin/cargo" <<EOF
+#!${REAL_BASH}
+set -euo pipefail
+case "\${1:-}" in
+  --version) echo "cargo 1.90.0-ifs" ;;
+  fmt) [[ "\${2:-}" == "--version" ]] && echo "rustfmt 1.90.0-ifs"; exit 0 ;;
+  clippy) [[ "\${2:-}" == "--version" ]] && echo "clippy 0.1.90-ifs"; exit 0 ;;
+  test)
+    [[ "\$IFS" == \$' \t\n' ]] || { echo "BAD_SHELL_IFS" >&2; exit 91; }
+    "${REAL_PYTHON3}" -I -B -c 'import os, sys; sys.exit(92 if "IFS" in os.environ else 0)'
+    : > "${ifs_probe_ran}"
+    exit 0
+    ;;
+  *) exit 0 ;;
+esac
+EOF
+chmod 0755 -- "$ifs_bin/cargo"
+rm -f -- "$ifs_probe_ran"
+
+run_adv none 30 "$FX_REPO" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$ifs_bin" "TMPDIR=$FX_TMP" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+  "IFS=a:e:" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC == 0 )) || fail "21.1 export -n -- IFS full run failed (rc=$LAST_RC) out=$(cat -- "$out_f") err=$(cat -- "$err_f")"
+[[ -f "$ifs_probe_ran" ]] || fail "21.1 IFS child probe did not run"
+grep -Fq "ALL STAGES PASSED" "$out_f" || fail "21.1 missing ALL STAGES PASSED"
+assert_no_scratch_leaks "21.1 export -n -- IFS" "$FX_TMP" "$FX_HOME"
+
+# Combined POSIXLY_CORRECT (1 & "") + BASH_FUNC_my-cmd%% + exported IFS="a:e:" fails closed on BOTH scripts
+local pc_val
+for pc_val in "1" ""; do
+  run_adv none 15 "$FX_REPO" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$ifs_bin" "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$FX_REPO" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+    "IFS=a:e:" "POSIXLY_CORRECT=$pc_val" "BASH_FUNC_my-cmd%%=() { return 0; }" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 1 )) || fail "21.1 ci-local.sh POSIXLY_CORRECT='$pc_val' + IFS smuggle expected rc=1, got $LAST_RC"
+  grep -Fq "ERROR [ci-local]: refusing residual BASH_FUNC_* environment variable: BASH_FUNC_my-cmd%%" "$err_f" \
+    || fail "21.1 ci-local.sh smuggle unexpected err: $(cat -- "$err_f")"
+
+  run_adv none 15 "$FX_DIR" "$out_f" "$err_f" \
+    "HOME=$missing_home" "PATH=$FX_BIN" "_EDITBAY_CI_TEST_ACTIVE=1" \
+    "IFS=a:e:" "POSIXLY_CORRECT=$pc_val" "BASH_FUNC_my-cmd%%=() { return 0; }" \
+    -- "$REAL_BASH" -- "$test_script"
+  (( LAST_RC == 1 )) || fail "21.1 test-ci-local.sh POSIXLY_CORRECT='$pc_val' + IFS smuggle expected rc=1, got $LAST_RC"
+  grep -Fq "ERROR [test-ci-local]: refusing residual BASH_FUNC_* environment variable: BASH_FUNC_my-cmd%%" "$err_f" \
+    || fail "21.1 test-ci-local.sh smuggle unexpected err: $(cat -- "$err_f")"
+done
+assert_no_scratch_leaks "21.1 POSIXLY_CORRECT+IFS" "$FX_TMP" "$FX_HOME"
+
+# 21.2 CPython 120 positive controls (EPIPE sys.stderr, EPIPE warnings.warn, Bash 5.3 2>&- cmdsub)
+run_adv_epipe 10 "$FX_DIR" "$out_f" "PATH=/usr/bin:/bin" \
+  -- "$REAL_PYTHON3" -I -B -c 'import sys
+try:
+    sys.stderr.write("boom\n")
+    sys.stderr.flush()
+except OSError:
+    pass
+sys.exit(1)'
+(( LAST_RC == 120 )) || fail "21.2 EPIPE sys.stderr.write positive control expected rc=120, got $LAST_RC"
+
+run_adv_epipe 10 "$FX_DIR" "$out_f" "PATH=/usr/bin:/bin" \
+  -- "$REAL_PYTHON3" -I -B -c 'import warnings; warnings.warn("boom-warn", UserWarning)'
+(( LAST_RC == 120 )) || fail "21.2 EPIPE warnings.warn positive control expected rc=120, got $LAST_RC"
+
+if (( BASH_VERSINFO[0] > 5 || (BASH_VERSINFO[0] == 5 && BASH_VERSINFO[1] >= 3) )); then
+  local pc_cmdsub="$FX_DIR/pc-cmdsub-120.sh"
+  cat > "$pc_cmdsub" <<EOF
+#!${REAL_BASH}
+exec 2>&-
+x="\$("${REAL_PYTHON3}" -I -B -c 'import sys; sys.stderr.write("boom\n"); sys.exit(1)')"
+EOF
+  chmod 0755 -- "$pc_cmdsub"
+  run_adv 2 10 "$FX_DIR" "$out_f" "$err_f" "PATH=/usr/bin:/bin" -- "$REAL_BASH" -- "$pc_cmdsub"
+  (( LAST_RC == 120 )) || fail "21.2 Bash 5.3 2>&- cmdsub sys.stderr positive control expected rc=120, got $LAST_RC"
+fi
+
+# Silent verifying Python gitleaks stub for EPIPE tests (real Go gitleaks aborts/SIGPIPEs on broken stderr)
+local epipe_bin="$FX_DIR/epipe-bin"
+local epipe_gl_log="$FX_DIR/epipe-gl.log"
+cp -a -- "$FX_BIN" "$epipe_bin"
+rm -f -- "$epipe_bin/gitleaks"
+cat > "$epipe_bin/gitleaks" <<EOF
+#!${REAL_PYTHON3}
+import sys
+mode = sys.argv[1] if len(sys.argv) > 1 else ""
+with open("${epipe_gl_log}", "a", encoding="utf-8") as f:
+    f.write(mode + "\n")
+sys.exit(0)
+EOF
+chmod 0755 -- "$epipe_bin/gitleaks"
+
+# Positive clean EPIPE full runs (--skip-gitleaks AND silent verifying stub -> rc=0, zero leaks)
+run_adv_epipe 30 "$FX_REPO" "$out_f" \
+  "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+  -- "$REAL_BASH" -- "$CI_LOCAL" --skip-gitleaks
+(( LAST_RC == 0 )) || fail "21.2 clean EPIPE --skip-gitleaks expected rc=0, got $LAST_RC out=$(cat -- "$out_f")"
+grep -Fq "ALL STAGES PASSED" "$out_f" || fail "21.2 clean EPIPE --skip-gitleaks missing ALL STAGES PASSED"
+assert_no_scratch_leaks "21.2 clean EPIPE --skip-gitleaks" "$FX_TMP" "$FX_HOME"
+
+rm -f -- "$epipe_gl_log"
+run_adv_epipe 30 "$FX_REPO" "$out_f" \
+  "HOME=$FX_HOME" "PATH=$epipe_bin" "TMPDIR=$FX_TMP" \
+  "FLEET_CI_REPO_DIR=$FX_REPO" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC == 0 )) || fail "21.2 clean EPIPE silent-stub expected rc=0, got $LAST_RC out=$(cat -- "$out_f")"
+grep -Fq "ALL STAGES PASSED" "$out_f" || fail "21.2 clean EPIPE silent-stub missing ALL STAGES PASSED"
+grep -Fxq "git" "$epipe_gl_log" || fail "21.2 clean EPIPE silent-stub did not invoke gitleaks git"
+assert_no_scratch_leaks "21.2 clean EPIPE silent-stub" "$FX_TMP" "$FX_HOME"
+
+# End-to-end 2>&- AND EPIPE error paths across ALL 5 inline Python blocks (exact rc=1, NEVER 120, NEVER 124)
+local ro_cache_home="$FX_DIR/ro-cache-home"
+mkdir -p -m 700 -- "$ro_cache_home/.cache"
+
+local ng_fifo_repo="$FX_DIR/ng-fifo-repo"
+populate_stub_repo "$ng_fifo_repo"
+"$REAL_MKFIFO" -m 0600 "$ng_fifo_repo/src/epipe-ng.fifo"
+
+local fd_mode
+for fd_mode in fd2 epipe; do
+  # Block 2: validate_startup_paths_py (HOME=/ and TMPDIR=/)
+  local bad_kv
+  for bad_kv in "HOME=/|TMPDIR=$FX_TMP" "HOME=$FX_HOME|TMPDIR=/"; do
+    local kv_h="${bad_kv%%|*}"
+    local kv_t="${bad_kv#*|}"
+    if [[ "$fd_mode" == "fd2" ]]; then
+      run_adv 2 15 "$FX_REPO" "$out_f" "$err_f" \
+        "$kv_h" "$kv_t" "PATH=$FX_BIN" \
+        "FLEET_CI_REPO_DIR=$FX_REPO" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+        -- "$REAL_BASH" -- "$CI_LOCAL"
+    else
+      run_adv_epipe 15 "$FX_REPO" "$out_f" \
+        "$kv_h" "$kv_t" "PATH=$FX_BIN" \
+        "FLEET_CI_REPO_DIR=$FX_REPO" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+        -- "$REAL_BASH" -- "$CI_LOCAL"
+    fi
+    (( LAST_RC == 1 )) || fail "21.2 Block 2 ($fd_mode, $bad_kv) expected rc=1 (not 120), got $LAST_RC"
+  done
+
+  # Block 1: validate_dir_py (unwritable 0500 HOME/.cache with TMPDIR unset)
+  chmod 0500 -- "$ro_cache_home/.cache"
+  if [[ "$fd_mode" == "fd2" ]]; then
+    run_adv 2 15 "$FX_REPO" "$out_f" "$err_f" \
+      "HOME=$ro_cache_home" "PATH=$FX_BIN" \
+      "FLEET_CI_REPO_DIR=$FX_REPO" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+      -- "$REAL_BASH" -- "$CI_LOCAL"
+  else
+    run_adv_epipe 15 "$FX_REPO" "$out_f" \
+      "HOME=$ro_cache_home" "PATH=$FX_BIN" \
+      "FLEET_CI_REPO_DIR=$FX_REPO" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+      -- "$REAL_BASH" -- "$CI_LOCAL"
+  fi
+  chmod 0700 -- "$ro_cache_home/.cache"
+  (( LAST_RC == 1 )) || fail "21.2 Block 1 ($fd_mode, ro cache) expected rc=1 (not 120), got $LAST_RC"
+
+  # Block 3: check_gitleaks_policy (nested .gitleaks.toml at Stage 0)
+  mkdir -p -- "$FX_REPO/sec21_nested"
+  printf '[allowlist]\n' > "$FX_REPO/sec21_nested/.gitleaks.toml"
+  if [[ "$fd_mode" == "fd2" ]]; then
+    run_adv 2 20 "$FX_REPO" "$out_f" "$err_f" \
+      "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+      "FLEET_CI_REPO_DIR=$FX_REPO" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+      -- "$REAL_BASH" -- "$CI_LOCAL"
+  else
+    run_adv_epipe 20 "$FX_REPO" "$out_f" \
+      "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+      "FLEET_CI_REPO_DIR=$FX_REPO" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+      -- "$REAL_BASH" -- "$CI_LOCAL"
+  fi
+  rm -rf -- "$FX_REPO/sec21_nested"
+  (( LAST_RC == 1 )) || fail "21.2 Block 3 ($fd_mode, nested toml) expected rc=1 (not 120), got $LAST_RC"
+  grep -Fq "=== [ci-local] gitleaks override & evidence pin preflight ===" "$out_f" \
+    || fail "21.2 Block 3 ($fd_mode) did not reach Stage 0"
+
+  # Block 5: check_shell_syntax orphan Cargo test entrypoint guard at Stage 1
+  mkdir -p -- "$FX_REPO/crates/demo/tests"
+  printf '[package]\nname = "demo"\nversion = "0.1.0"\nedition = "2021"\nautotests = false\n' > "$FX_REPO/crates/demo/Cargo.toml"
+  printf '#[test] fn orphan() {}\n' > "$FX_REPO/crates/demo/tests/orphan.rs"
+  if [[ "$fd_mode" == "fd2" ]]; then
+    run_adv 2 20 "$FX_REPO" "$out_f" "$err_f" \
+      "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+      "FLEET_CI_REPO_DIR=$FX_REPO" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+      -- "$REAL_BASH" -- "$CI_LOCAL"
+  else
+    run_adv_epipe 20 "$FX_REPO" "$out_f" \
+      "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+      "FLEET_CI_REPO_DIR=$FX_REPO" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+      -- "$REAL_BASH" -- "$CI_LOCAL"
+  fi
+  rm -rf -- "$FX_REPO/crates"
+  (( LAST_RC == 1 )) || fail "21.2 Block 5 ($fd_mode, orphan test) expected rc=1 (not 120), got $LAST_RC"
+  grep -Fq "=== [ci-local] shell syntax check (scripts/*.sh, bin/*) ===" "$out_f" \
+    || fail "21.2 Block 5 ($fd_mode) did not reach Stage 1"
+
+  # Block 4 (git mode): Stage 7 FIFO using silent verifying gitleaks stub on EPIPE so git scan reaches copy_for_scan_batch
+  "$REAL_MKFIFO" -m 0600 "$FX_REPO/src/sec21-git.fifo"
+  rm -f -- "$epipe_gl_log"
+  if [[ "$fd_mode" == "fd2" ]]; then
+    run_adv 2 30 "$FX_REPO" "$out_f" "$err_f" \
+      "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+      "FLEET_CI_REPO_DIR=$FX_REPO" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+      -- "$REAL_BASH" -- "$CI_LOCAL"
+  else
+    run_adv_epipe 30 "$FX_REPO" "$out_f" \
+      "HOME=$FX_HOME" "PATH=$epipe_bin" "TMPDIR=$FX_TMP" \
+      "FLEET_CI_REPO_DIR=$FX_REPO" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+      -- "$REAL_BASH" -- "$CI_LOCAL"
+  fi
+  rm -f -- "$FX_REPO/src/sec21-git.fifo"
+  (( LAST_RC != 124 )) || fail "21.2 Block 4 git FIFO ($fd_mode) hung (rc=124)!"
+  (( LAST_RC == 1 )) || fail "21.2 Block 4 git FIFO ($fd_mode) expected rc=1 (not 120), got $LAST_RC"
+  grep -Fq "=== [ci-local] gitleaks secret scan ===" "$out_f" \
+    || fail "21.2 Block 4 git FIFO ($fd_mode) did not reach Stage 7"
+  if [[ "$fd_mode" == "epipe" ]]; then
+    grep -Fxq "git" "$epipe_gl_log" || fail "21.2 Block 4 git FIFO (epipe) stub did not log git scan"
+    if grep -Fxq "dir" "$epipe_gl_log"; then
+      fail "21.2 Block 4 git FIFO (epipe) unexpectedly ran gitleaks dir despite FIFO!"
+    fi
+  fi
+
+  # Block 4 (non-git mode): copy_for_scan_batch nongit runs BEFORE gitleaks dir (works with REAL gitleaks even on EPIPE!)
+  if [[ "$fd_mode" == "fd2" ]]; then
+    run_adv 2 30 "$ng_fifo_repo" "$out_f" "$err_f" \
+      "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+      "FLEET_CI_REPO_DIR=$ng_fifo_repo" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+      -- "$REAL_BASH" -- "$CI_LOCAL"
+  else
+    run_adv_epipe 30 "$ng_fifo_repo" "$out_f" \
+      "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+      "FLEET_CI_REPO_DIR=$ng_fifo_repo" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+      -- "$REAL_BASH" -- "$CI_LOCAL"
+  fi
+  (( LAST_RC != 124 )) || fail "21.2 Block 4 non-git FIFO ($fd_mode) hung (rc=124)!"
+  (( LAST_RC == 1 )) || fail "21.2 Block 4 non-git FIFO ($fd_mode) expected rc=1 (not 120), got $LAST_RC"
+  grep -Fq "=== [ci-local] gitleaks secret scan ===" "$out_f" \
+    || fail "21.2 Block 4 non-git FIFO ($fd_mode) did not reach Stage 7"
+  assert_no_scratch_leaks "21.2 ($fd_mode)" "$FX_TMP" "$FX_HOME"
+done
+
+# 21.3 5-block extracted warnings.showwarning direct-FD-2 verification (file=None under EPIPE/2>&-/open + file=StringIO)
+local wb_dir="$FX_DIR/wb-warn"
+local wb_repo="$wb_dir/repo"
+local wb_home="$wb_dir/home"
+local wb_tmp="$wb_home/tmp"
+local wb_scan="$wb_dir/scan"
+mkdir -p -m 700 -- "$wb_dir" "$wb_tmp"
+populate_stub_repo "$wb_repo"
+mkdir -p -- "$wb_repo/crates/okcrate/tests"
+cat > "$wb_repo/crates/okcrate/Cargo.toml" <<'EOF'
+[package]
+name = "okcrate"
+version = "0.1.0"
+edition = "2021"
+autotests = false
+
+[[test]]
+name = "ok"
+path = "tests/ok.rs"
+EOF
+printf '#[test] fn ok() {}\n' > "$wb_repo/crates/okcrate/tests/ok.rs"
+init_git_fixture "$wb_repo"
+
+"$REAL_PYTHON3" -I -B - "$CI_LOCAL" "$wb_dir" <<'PY' || fail "21.3 failed to extract 5 inline PY blocks"
+import os, re, sys
+
+ci_path, out_dir = sys.argv[1], sys.argv[2]
+text = open(ci_path, encoding="utf-8").read()
+blocks = re.findall(r"<<'PY'[^\n]*\n(.*?)\nPY\b", text, re.S)
+assert len(blocks) == 5, f"expected 5 PY blocks, got {len(blocks)}"
+hook = "warnings.showwarning = _showwarning"
+probe = (
+    hook + "\n"
+    "import io as _eb_io\n"
+    "warnings.warn('eb-probe-default-warn', UserWarning)\n"
+    "_eb_buf = _eb_io.StringIO()\n"
+    "warnings.showwarning('eb-probe-explicit-warn', UserWarning, 'probe.py', 1, file=_eb_buf)\n"
+    "assert 'eb-probe-explicit-warn' in _eb_buf.getvalue(), 'explicit file delegation failed'\n"
+)
+for idx, body in enumerate(blocks, start=1):
+    assert body.count(hook) == 1, f"block #{idx} expected exactly 1 '{hook}' line"
+    patched = body.replace(hook, probe, 1)
+    with open(os.path.join(out_dir, f"block_{idx}.py"), "w", encoding="utf-8") as f:
+        f.write(patched)
+PY
+
+local b_idx
+for b_idx in 1 2 3 4 5; do
+  local b_script="$wb_dir/block_${b_idx}.py"
+  local b_mode
+  for b_mode in epipe fd2 open; do
+    rm -rf -- "$wb_scan" && mkdir -p -m 700 -- "$wb_scan"
+    rm -f -- "$wb_dir/pinned.out" "$wb_dir/state.out"
+    local -a b_args=()
+    case "$b_idx" in
+      1) b_args=("dir" "$wb_repo" "probe-dir") ;;
+      2) b_args=("$wb_home" "$wb_repo/scripts" "$wb_repo/scripts" "$wb_repo" "" "$wb_tmp") ;;
+      3) b_args=("$wb_repo" "$wb_dir/pinned.out" "$wb_dir/state.out" "$REAL_GIT") ;;
+      4) b_args=("nongit" "$wb_repo" "$wb_scan" "" "") ;;
+      5) b_args=("$wb_repo") ;;
+    esac
+    if [[ "$b_mode" == "epipe" ]]; then
+      run_adv_epipe 15 "$wb_repo" "$out_f" "PATH=/usr/bin:/bin" \
+        -- "$REAL_PYTHON3" -I -B "$b_script" "${b_args[@]}"
+      (( LAST_RC == 0 )) || fail "21.3 Block #$b_idx warnings.showwarning under EPIPE expected rc=0 (not 120), got $LAST_RC"
+    elif [[ "$b_mode" == "fd2" ]]; then
+      run_adv 2 15 "$wb_repo" "$out_f" "$err_f" "PATH=/usr/bin:/bin" \
+        -- "$REAL_PYTHON3" -I -B "$b_script" "${b_args[@]}"
+      (( LAST_RC == 0 )) || fail "21.3 Block #$b_idx warnings.showwarning under 2>&- expected rc=0 (not 120), got $LAST_RC"
+    else
+      run_adv none 15 "$wb_repo" "$out_f" "$err_f" "PATH=/usr/bin:/bin" \
+        -- "$REAL_PYTHON3" -I -B "$b_script" "${b_args[@]}"
+      (( LAST_RC == 0 )) || fail "21.3 Block #$b_idx warnings.showwarning under open FD-2 failed (rc=$LAST_RC) err=$(cat -- "$err_f")"
+      grep -Fq "eb-probe-default-warn" "$err_f" \
+        || fail "21.3 Block #$b_idx open FD-2 missing default warning on stderr: $(cat -- "$err_f")"
+      if grep -Fq "eb-probe-explicit-warn" "$err_f"; then
+        fail "21.3 Block #$b_idx leaked explicit-file warning onto FD 2: $(cat -- "$err_f")"
+      fi
+    fi
+  done
+done
+
+pass "3fed0a7 export -n -- IFS + POSIXLY_CORRECT, CPython 120 2>&-/EPIPE across all 5 Python blocks, and 5-block extracted warnings.showwarning"
+}
+
+group_22() {
+# 22. fleet-ci 3fed0a7 parity: 2-site hostile mktemp _mk_dir/_mk_rc/_mk_canon + bidirectional
+#     repo-overlap containment, and '..' symlink-traversal closure across all 4 validators
+make_fixture_case "sec22-mktemp-dotdot" 1 1 1
+
+local out_f="$FX_DIR/g22.out"
+local err_f="$FX_DIR/g22.err"
+local active_repo="${_EDITBAY_CI_ACTIVE_REPO:-$ROOT}"
+local test_script="$ROOT/scripts/test-ci-local.sh"
+local missing_home="$FX_DIR/nonexistent-home"
+
+# 22.1 Non-vacuous hostile mktemp validation across Site 1 (CI_TMPDIR, TMPDIR unset) &
+#      Site 2 (CI_WORK, adopted strictly in-HOME TMPDIR)
+local mk_dir="$FX_DIR/mk-cases"
+local mk_bin="$mk_dir/mk-bin"
+local mk_home="$mk_dir/home"
+local mk_cache="$mk_home/.cache"
+local mk_adopted="$mk_home/adopted-tmp"
+local mk_sent_outside="$mk_dir/outside-sentinel"
+local mk_counter="$mk_dir/mk.count"
+local real_mktemp="$MKTEMP_BIN"
+mkdir -p -m 700 -- "$mk_dir" "$mk_cache" "$mk_adopted" "$mk_sent_outside"
+printf 'KEEP_OUTSIDE\n' > "$mk_sent_outside/keep.txt"
+
+cp -a -- "$FX_BIN" "$mk_bin"
+rm -f -- "$mk_bin/mktemp"
+cat > "$mk_bin/mktemp" <<EOF
+#!${REAL_BASH}
+set -euo pipefail
+n=0
+if [[ -f "${mk_counter}" ]]; then
+  read -r n < "${mk_counter}" || n=0
+fi
+n=\$((n + 1))
+printf '%d\n' "\$n" > "${mk_counter}"
+if (( n != \${SEC22_MK_TARGET_CALL:-1} )); then
+  exec "${real_mktemp}" "\$@"
+fi
+if [[ "\${SEC22_MK_MODE:-}" == "fail_after_create" ]]; then
+  mkdir -p -m 700 -- "\${SEC22_MK_OUT}"
+  printf 'KEEP_FAILRC\n' > "\${SEC22_MK_OUT}/keep.txt"
+  printf '%s\n' "\${SEC22_MK_OUT}"
+  exit 2
+fi
+printf '%s\n' "\${SEC22_MK_OUT}"
+exit 0
+EOF
+chmod 0755 -- "$mk_bin/mktemp"
+
+run_mk_site_22() {
+  local site_lbl="$1" parent="$2" prefix="$3" tmpdir_env="$4" fail_msg="$5" ov_msg="$6"
+  local p_x="$parent/${prefix}x"
+  local p_local="$parent/keep-local"
+  local p_sym="$parent/${prefix}sym"
+  local p_nl="$parent/${prefix}a"$'\n'"b"
+  local p_empty="$parent/${prefix}"
+  local p_ro="$parent/${prefix}ro"
+  local p_fail="$parent/${prefix}failrc"
+  local p_wrap="$parent/${prefix}wrap"
+  local p_wrap_repo="$p_wrap/repo"
+
+  mkdir -p -m 700 -- "$p_x" "$p_local" "$p_nl" "$p_empty" "$p_ro"
+  printf 'KEEP_LOCAL\n' > "$p_local/keep.txt"
+  printf 'KEEP_NL\n' > "$p_nl/keep.txt"
+  printf 'KEEP_EMPTY_SUFFIX\n' > "$p_empty/keep.txt"
+  printf 'KEEP_RO0500\n' > "$p_ro/keep.txt"
+  chmod 0500 -- "$p_ro"
+  ln -sfn "$mk_sent_outside" "$p_sym"
+
+  local -a base_env=("HOME=$mk_home" "PATH=$mk_bin" "_EDITBAY_CI_ACTIVE_REPO=$active_repo")
+  if [[ -n "$tmpdir_env" ]]; then
+    base_env+=("TMPDIR=$tmpdir_env")
+  fi
+
+  local p_spec p_rest p_name p_mode p_out p_expect_err
+  for p_spec in \
+    "outside|normal|$mk_sent_outside|$fail_msg" \
+    "traversal|normal|${p_x}/../keep-local|$fail_msg" \
+    "trailing_slash_sym|normal|${p_sym}/|$fail_msg" \
+    "embedded_nl|normal|${p_nl}|$fail_msg" \
+    "empty_suffix|normal|${p_empty}|$fail_msg" \
+    "ro0500|normal|${p_ro}|is not readable/writable/searchable" \
+    "fail_after_create|fail_after_create|${p_fail}|$fail_msg"; do
+    p_name="${p_spec%%|*}"; p_rest="${p_spec#*|}"
+    p_mode="${p_rest%%|*}"; p_rest="${p_rest#*|}"
+    p_out="${p_rest%%|*}"
+    p_expect_err="${p_rest#*|}"
+    [[ -n "$p_expect_err" ]] || fail "22.1 $site_lbl ($p_name) empty expected error pattern"
+    rm -f -- "$mk_counter"
+    rm -rf -- "$p_fail"
+    run_adv none 15 "$FX_REPO" "$out_f" "$err_f" \
+      "${base_env[@]}" \
+      "FLEET_CI_REPO_DIR=$FX_REPO" \
+      "SEC22_MK_TARGET_CALL=1" \
+      "SEC22_MK_MODE=$p_mode" \
+      "SEC22_MK_OUT=$p_out" \
+      -- "$REAL_BASH" -- "$CI_LOCAL"
+    (( LAST_RC == 1 )) || fail "22.1 $site_lbl ($p_name) expected rc=1, got $LAST_RC err=$(cat -- "$err_f")"
+    [[ "$(cat -- "$mk_counter" 2>/dev/null || true)" == "1" ]] \
+      || fail "22.1 $site_lbl ($p_name) vacuous: mktemp count=$(cat -- "$mk_counter" 2>/dev/null || echo 0)"
+    grep -Fq "$p_expect_err" "$err_f" \
+      || fail "22.1 $site_lbl ($p_name) expected '$p_expect_err', got: $(cat -- "$err_f")"
+    if [[ "$p_name" == "fail_after_create" ]]; then
+      [[ -f "$p_fail/keep.txt" ]] || fail "22.1 $site_lbl (fail_after_create) improperly owned/deleted $p_fail!"
+      rm -rf -- "$p_fail"
+    fi
+  done
+
+  # Bidirectional repo-overlap: hostile mktemp returns $p_wrap containing nested $p_wrap_repo
+  populate_stub_repo "$p_wrap_repo"
+  printf 'KEEP_NESTED_REPO\n' > "$p_wrap_repo/keep-repo.txt"
+  rm -f -- "$mk_counter"
+  run_adv none 15 "$p_wrap_repo" "$out_f" "$err_f" \
+    "${base_env[@]}" \
+    "FLEET_CI_REPO_DIR=$p_wrap_repo" \
+    "SEC22_MK_TARGET_CALL=1" \
+    "SEC22_MK_MODE=normal" \
+    "SEC22_MK_OUT=$p_wrap" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 1 )) || fail "22.1 $site_lbl (bidirectional_overlap) expected rc=1, got $LAST_RC err=$(cat -- "$err_f")"
+  [[ "$(cat -- "$mk_counter" 2>/dev/null || true)" == "1" ]] \
+    || fail "22.1 $site_lbl (bidirectional_overlap) vacuous: mktemp count=$(cat -- "$mk_counter" 2>/dev/null || echo 0)"
+  grep -Fq "$ov_msg" "$err_f" \
+    || fail "22.1 $site_lbl (bidirectional_overlap) expected '$ov_msg', got: $(cat -- "$err_f")"
+  [[ -f "$p_wrap_repo/keep-repo.txt" ]] \
+    || fail "22.1 $site_lbl (bidirectional_overlap) DELETED nested repo sentinel!"
+
+  # Verify all sentinels survived untouched, then clean up test artifacts
+  chmod 0700 -- "$p_ro"
+  [[ -f "$mk_sent_outside/keep.txt" ]] || fail "22.1 $site_lbl deleted outside sentinel!"
+  [[ -f "$p_local/keep.txt" ]] || fail "22.1 $site_lbl deleted keep-local sentinel!"
+  [[ -f "$p_nl/keep.txt" ]] || fail "22.1 $site_lbl deleted embedded-nl sentinel!"
+  [[ -f "$p_empty/keep.txt" ]] || fail "22.1 $site_lbl deleted empty-suffix sentinel!"
+  [[ -f "$p_ro/keep.txt" ]] || fail "22.1 $site_lbl deleted ro0500 sentinel!"
+  rm -rf -- "$p_x" "$p_local" "$p_sym" "$p_nl" "$p_empty" "$p_ro" "$p_fail" "$p_wrap"
+  [[ -z "$(ls -A -- "$parent")" ]] || fail "22.1 $site_lbl left unexpected entries in $parent: $(ls -A -- "$parent")"
+}
+
+run_mk_site_22 "Site1:CI_TMPDIR" "$mk_cache" "editbay-ci." "" \
+  "Failed to create private temporary directory" \
+  "Refusing TMPDIR overlapping repository directory:"
+
+run_mk_site_22 "Site2:CI_WORK" "$mk_adopted" "editbay-work." "$mk_adopted" \
+  "Failed to create private work directory" \
+  "Refusing CI work directory overlapping repository directory:"
+
+# 22.2 '..' symlink-traversal closure across FLEET_CI_REPO_DIR, git_top, ci-local.sh $0, & test-ci-local.sh $0
+#      (separate $dd_test_repo keeps $dd_repo/scripts/test-ci-local.sh as stub exit 0 -> zero fork-bomb!)
+local dd_root="$FX_DIR/dotdot"
+local dd_real_sub="$dd_root/real_sub"
+local dd_other_sub="$dd_root/other_sub"
+local dd_sym_sub="$dd_root/sym_sub"
+local dd_repo="$dd_root/repo"
+local dd_test_repo="$dd_root/test-repo"
+mkdir -p -m 700 -- "$dd_real_sub" "$dd_other_sub" "$dd_test_repo/scripts"
+ln -s "$dd_real_sub" "$dd_sym_sub"
+
+populate_stub_repo "$dd_repo"
+cp -- "$CI_LOCAL" "$dd_repo/scripts/ci-local.sh"
+chmod 0755 -- "$dd_repo/scripts/ci-local.sh"
+init_git_fixture "$dd_repo"
+
+cp -- "$test_script" "$dd_test_repo/scripts/test-ci-local.sh"
+chmod 0755 -- "$dd_test_repo/scripts/test-ci-local.sh"
+
+# (a) Negative: FLEET_CI_REPO_DIR with absolute & non-leading relative '..' MUST fail closed
+local bad_repo
+for bad_repo in "$dd_root/sym_sub/../repo" "sym_sub/../repo" "./sym_sub/../repo"; do
+  run_adv none 15 "$dd_root" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$bad_repo" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 1 )) || fail "22.2 FLEET_CI_REPO_DIR='$bad_repo' expected rc=1, got $LAST_RC"
+  grep -Fq "refusing '..' component in FLEET_CI_REPO_DIR" "$err_f" \
+    || fail "22.2 FLEET_CI_REPO_DIR='$bad_repo' unexpected err: $(cat -- "$err_f")"
+done
+
+run_adv none 15 "$dd_other_sub" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+  "FLEET_CI_REPO_DIR=../sym_sub/../repo" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC == 1 )) || fail "22.2 FLEET_CI_REPO_DIR='../sym_sub/../repo' expected rc=1, got $LAST_RC"
+grep -Fq "refusing '..' component in FLEET_CI_REPO_DIR" "$err_f" \
+  || fail "22.2 FLEET_CI_REPO_DIR='../sym_sub/../repo' unexpected err: $(cat -- "$err_f")"
+
+# (b) Negative & Positive: git_top (git rev-parse --show-toplevel) '..' closure
+local git_top_bin="$FX_DIR/dd-git-top-bin"
+cp -a -- "$FX_BIN" "$git_top_bin"
+rm -f -- "$git_top_bin/git"
+cat > "$git_top_bin/git" <<EOF
+#!${REAL_BASH}
+if [[ "\${1:-}" == "rev-parse" && "\${2:-}" == "--show-toplevel" ]]; then
+  printf '%s\n' "\${STUB_GIT_TOP}"
+  exit 0
+fi
+exec "${REAL_GIT}" "\$@"
+EOF
+chmod 0755 -- "$git_top_bin/git"
+
+local bad_top
+for bad_top in "$dd_root/sym_sub/../repo" "src/.." "./src/.."; do
+  run_adv none 15 "$dd_repo" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$git_top_bin" "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$dd_repo" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+    "STUB_GIT_TOP=$bad_top" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 1 )) || fail "22.2 git_top='$bad_top' expected rc=1, got $LAST_RC"
+  grep -Fq "refusing '..' component in git toplevel" "$err_f" \
+    || fail "22.2 git_top='$bad_top' unexpected err: $(cat -- "$err_f")"
+done
+
+run_adv none 30 "$dd_repo" "$out_f" "$err_f" \
+  "HOME=$FX_HOME" "PATH=$git_top_bin" "TMPDIR=$FX_TMP" \
+  "FLEET_CI_REPO_DIR=$dd_repo" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+  "STUB_GIT_TOP=../repo" \
+  -- "$REAL_BASH" -- "$CI_LOCAL"
+(( LAST_RC == 0 )) || fail "22.2 clean leading git_top='../repo' failed (rc=$LAST_RC) err=$(cat -- "$err_f")"
+grep -Fq "ALL STAGES PASSED" "$out_f" || fail "22.2 git_top='../repo' missing ALL STAGES PASSED"
+assert_no_scratch_leaks "22.2 git_top='../repo'" "$FX_TMP" "$FX_HOME"
+
+# (c) Negative: ci-local.sh $0 traversing sym_sub/../repo under BASHOPTS=bash_source_fullpath (FLEET_CI_REPO_DIR unset)
+local bad_inv
+for bad_inv in \
+  "$dd_root/sym_sub/../repo/scripts/ci-local.sh" \
+  "sym_sub/../repo/scripts/ci-local.sh" \
+  "./sym_sub/../repo/scripts/ci-local.sh"; do
+  run_adv none 15 "$dd_root" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+    "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+    "BASHOPTS=bash_source_fullpath" \
+    -- "$REAL_BASH" -- "$bad_inv"
+  (( LAST_RC == 1 )) || fail "22.2 ci-local.sh \$0='$bad_inv' expected rc=1, got $LAST_RC"
+  grep -Eq "refusing '\.\.' component in (script|invoked script) directory" "$err_f" \
+    || fail "22.2 ci-local.sh \$0='$bad_inv' unexpected err: $(cat -- "$err_f")"
+done
+
+# (d) Negative: test-ci-local.sh $0 traversing sym_sub/../test-repo under BASHOPTS=bash_source_fullpath (double-fused!)
+for bad_inv in \
+  "$dd_root/sym_sub/../test-repo/scripts/test-ci-local.sh" \
+  "sym_sub/../test-repo/scripts/test-ci-local.sh" \
+  "./sym_sub/../test-repo/scripts/test-ci-local.sh"; do
+  run_adv none 15 "$dd_root" "$out_f" "$err_f" \
+    "HOME=$missing_home" "PATH=$FX_BIN" "_EDITBAY_CI_TEST_ACTIVE=1" \
+    "BASHOPTS=bash_source_fullpath" \
+    -- "$REAL_BASH" -- "$bad_inv"
+  (( LAST_RC == 1 )) || fail "22.2 test-ci-local.sh \$0='$bad_inv' expected rc=1, got $LAST_RC"
+  grep -Eq "refusing '\.\.' component in (test script|invoked test script) directory" "$err_f" \
+    || fail "22.2 test-ci-local.sh \$0='$bad_inv' unexpected err: $(cat -- "$err_f")"
+done
+
+run_adv none 15 "$dd_other_sub" "$out_f" "$err_f" \
+  "HOME=$missing_home" "PATH=$FX_BIN" "_EDITBAY_CI_TEST_ACTIVE=1" \
+  "BASHOPTS=bash_source_fullpath" \
+  -- "$REAL_BASH" -- "../sym_sub/../test-repo/scripts/test-ci-local.sh"
+(( LAST_RC == 1 )) || fail "22.2 test-ci-local.sh \$0='../sym_sub/../...' expected rc=1, got $LAST_RC"
+grep -Eq "refusing '\.\.' component in (test script|invoked test script) directory" "$err_f" \
+  || fail "22.2 test-ci-local.sh \$0='../sym_sub/../...' unexpected err: $(cat -- "$err_f")"
+
+# (e) Positive: clean leading ../repo & ./../repo via FLEET_CI_REPO_DIR and $0 (both scripts) MUST pass cleanly
+local good_dd
+for good_dd in "../repo" "./../repo"; do
+  run_adv none 30 "$dd_other_sub" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+    "FLEET_CI_REPO_DIR=$good_dd" "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+    -- "$REAL_BASH" -- "$CI_LOCAL"
+  (( LAST_RC == 0 )) || fail "22.2 clean FLEET_CI_REPO_DIR='$good_dd' failed (rc=$LAST_RC) err=$(cat -- "$err_f")"
+  grep -Fq "ALL STAGES PASSED" "$out_f" || fail "22.2 clean FLEET_CI_REPO_DIR='$good_dd' missing ALL STAGES PASSED"
+  assert_no_scratch_leaks "22.2 clean FLEET_CI_REPO_DIR='$good_dd'" "$FX_TMP" "$FX_HOME"
+done
+
+for good_dd in "../repo/scripts/ci-local.sh" "./../repo/scripts/ci-local.sh"; do
+  run_adv none 30 "$dd_other_sub" "$out_f" "$err_f" \
+    "HOME=$FX_HOME" "PATH=$FX_BIN" "TMPDIR=$FX_TMP" \
+    "_EDITBAY_CI_ACTIVE_REPO=$active_repo" \
+    -- "$REAL_BASH" -- "$good_dd"
+  (( LAST_RC == 0 )) || fail "22.2 clean ci-local.sh \$0='$good_dd' failed (rc=$LAST_RC) err=$(cat -- "$err_f")"
+  grep -Fq "ALL STAGES PASSED" "$out_f" || fail "22.2 clean ci-local.sh \$0='$good_dd' missing ALL STAGES PASSED"
+  assert_no_scratch_leaks "22.2 clean ci-local.sh \$0='$good_dd'" "$FX_TMP" "$FX_HOME"
+done
+
+for good_dd in "../test-repo/scripts/test-ci-local.sh" "./../test-repo/scripts/test-ci-local.sh"; do
+  run_adv none 15 "$dd_other_sub" "$out_f" "$err_f" \
+    "HOME=$missing_home" "PATH=$FX_BIN" "_EDITBAY_CI_TEST_ACTIVE=1" \
+    -- "$REAL_BASH" -- "$good_dd"
+  (( LAST_RC == 1 )) || fail "22.2 clean test-ci-local.sh \$0='$good_dd' expected recursion-guard rc=1, got $LAST_RC"
+  grep -Fq "Refusing nested recursive invocation of scripts/test-ci-local.sh" "$err_f" \
+    || fail "22.2 clean test-ci-local.sh \$0='$good_dd' unexpected err: $(cat -- "$err_f")"
+done
+
+pass "3fed0a7 2-site hostile mktemp _mk_dir/_mk_rc/_mk_canon + bidirectional repo-overlap and '..' symlink-traversal closure"
+}
+
+# Run all 22 independent fixture groups in parallel (bounded for OOM-safety).
 MAX_JOBS="${_REQ_TEST_JOBS:-}"
 if [[ -z "$MAX_JOBS" ]]; then
   if command -v nproc >/dev/null 2>&1; then
@@ -4426,9 +5270,9 @@ if [[ -z "$MAX_JOBS" ]]; then
   fi
 fi
 
-ALL_GROUPS=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20)
-# Launch heaviest groups first (LPT: Group 18 has 106 tool-decoy runs) to minimize tail latency, then report 1..20 in order.
-LAUNCH_ORDER=(18 12 17 19 14 15 13 20 16 7 9 2 6 11 4 8 5 1 3 10)
+ALL_GROUPS=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22)
+# Launch heaviest groups first (LPT: Group 18 has 106 tool-decoy runs; 21/22 run 3fed0a7 regressions) to minimize tail latency, then report 1..22 in order.
+LAUNCH_ORDER=(18 21 22 12 17 19 14 15 13 20 16 7 9 2 6 11 4 8 5 1 3 10)
 (( ${#LAUNCH_ORDER[@]} == ${#ALL_GROUPS[@]} )) || fail "LAUNCH_ORDER and ALL_GROUPS count mismatch"
 declare -A _SEEN_LAUNCH=()
 for g in "${LAUNCH_ORDER[@]}"; do
